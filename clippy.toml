@@ -1,0 +1,3 @@
+# Keep in step with rust-toolchain.toml (MSRV = pinned toolchain).
+msrv = "1.99"
+too-many-arguments-threshold = 9

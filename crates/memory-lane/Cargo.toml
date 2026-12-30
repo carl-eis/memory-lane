@@ -1,0 +1,16 @@
+[package]
+name = "memory-lane"
+description = "Memory Lane: sort through agents' memories and organise projects (egui/eframe on wgpu)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+memory-core.workspace = true
+# x11 and wayland are the Linux window backends, which `default-features = false` would
+# otherwise leave out. clipboard is the system's, for copy and paste.
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "links", "wgpu", "x11", "wayland"] }
+
+[lints]
+workspace = true

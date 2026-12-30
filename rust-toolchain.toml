@@ -1,0 +1,5 @@
+# The same pinned stable as asset-studio. Bump deliberately, with clippy.toml and Cargo.toml.
+[toolchain]
+channel = "1.99.0"
+components = ["rustfmt", "clippy", "rust-analyzer"]
+profile = "minimal"

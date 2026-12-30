@@ -1,0 +1,53 @@
+[tools]
+# Rust is not pinned here: rust-toolchain.toml pins it and rustup installs it on the
+# first build. Pinning it in mise too would override that file.
+# Licence, advisory and source checks (cargo deny check), used by `mise run deny`.
+cargo-deny = "0.22.3"
+
+# Tasks: thin wrappers around cargo. Extra arguments are passed through to the last
+# command, e.g. `mise run test -p memory-core`. `mise tasks` lists them.
+
+[tasks.build]
+description = "Build the workspace (add --release for a release build)"
+run = "cargo build --workspace"
+
+[tasks.release]
+description = "Build the release binary: target/release/memory-lane"
+run = "cargo build --workspace --release"
+
+[tasks.run]
+description = "Open Memory Lane"
+run = "cargo run -p memory-lane --"
+
+[tasks.test]
+description = "Run the workspace tests (extra args go to cargo test)"
+run = "cargo test --workspace"
+
+[tasks.fmt]
+description = "Format the workspace in place"
+run = "cargo fmt --all"
+
+[tasks."fmt:check"]
+description = "Check formatting without changing files"
+run = "cargo fmt --all --check"
+
+[tasks.clippy]
+description = "Run clippy on every target, warnings as errors"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+[tasks.lint]
+description = "Check formatting and run clippy"
+run = [{ task = "fmt:check" }, { task = "clippy" }]
+
+[tasks.deny]
+description = "Run cargo deny check (licences, advisories, bans, sources)"
+run = "cargo deny check"
+
+[tasks.ci]
+description = "Run every check in order: fmt check, clippy, test and cargo deny"
+run = [
+  { task = "fmt:check" },
+  { task = "clippy" },
+  { task = "test" },
+  { task = "deny" },
+]

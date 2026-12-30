@@ -1,0 +1,14 @@
+# Rust build output
+target/
+
+# Scratch output
+/out/
+
+# Local settings, not shared
+mise.local.toml
+.claude/settings.local.json
+.env
+
+# OS files
+.DS_Store
+Thumbs.db
