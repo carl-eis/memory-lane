@@ -1,4 +1,4 @@
-//! What works beside the core: the model for search by meaning, and (for the desktop app)
+//! What works beside the core: the model for search by meaning, and (for the daemon)
 //! the service that keeps documents indexed and runs the extractor.
 
 pub mod embed;

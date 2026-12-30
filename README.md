@@ -1,8 +1,9 @@
 # Memory Lane
 
 A multi-purpose memory for coding agents, in Rust: a local database of memories, tools for
-agents to read and write it, a task board they share with you, and a desktop app to sort through
-memories, plan tasks and organise projects.
+agents to read and write it, a task board they share with you, a daemon in the system tray that
+works in the background, and a desktop app to sort through memories, plan tasks and organise
+projects.
 
 - **Memories** are short statements of a kind: decision, rule, fact, preference, change, recipe,
   question, or what something is. Each can say why, and what it is about: files, documents,
@@ -23,6 +24,23 @@ it, in `%APPDATA%\memory-lane` (Windows),
 `~/Library/Application Support/memory-lane` (macOS) or `~/.local/share/memory-lane` (Linux).
 `MEMORY_LANE_DB` names another one.
 
+## The programs
+
+- `memory-laned`, the daemon, indexes documents, learns, and holds the model for search by
+  meaning. Its icon in the system tray shows what it is doing; its menu opens the app or the
+  tasks, pauses the background work and has the daemon start at login (off until you turn it on).
+- `memory-lane`, the desktop app, starts the daemon when none runs. The daemon goes on when the
+  window is closed.
+- `mlane` is for agents and scripts. `mlane daemon start|stop|pause|resume|status` is the daemon's
+  menu on the command line.
+
+Each opens the database itself, so the app and the agents' tools work while the daemon is stopped.
+When it runs, all of them use its model, which is then in memory once. They talk to it over a named
+pipe (Windows) or a Unix socket beside the database, open to your user alone.
+
+On Linux the icon needs a panel that shows StatusNotifierItem icons (KDE does; GNOME needs an
+extension). Without one the daemon works the same.
+
 ## Build and run
 
 The toolchain (Rust 1.99.0) is pinned in `rust-toolchain.toml`; `rustup` installs it on the
@@ -30,8 +48,9 @@ first build. [mise](https://mise.jdx.dev) runs the tasks:
 
 ```text
 mise install       # cargo-deny, for the checks
-mise run run       # open the app
-mise run release   # target/release/memory-lane and mlane
+mise run run       # open the app, with a fresh daemon
+mise run stop      # stop the daemon, whose file Windows cannot replace while it runs
+mise run release   # memory-lane, memory-laned and mlane, in target/release
 mise run ci        # fmt check, clippy, tests and cargo deny
 ```
 
@@ -46,7 +65,7 @@ sudo apt-get install libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-s
 On Windows, a machine without the build tools needs the
 [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
 
-Keep `mlane` beside `memory-lane`: the app starts it to give the extractor its tools.
+Keep the three programs in one folder: they start each other.
 
 ## For agents
 
@@ -80,8 +99,8 @@ For opencode, in `opencode.json`:
 }
 ```
 
-The command line and the server work while the app is closed. Indexing new documents, meaning
-and learning happen while it is open; `mlane index` indexes on demand.
+The command line and the server work without the daemon. New documents are indexed and learned from
+while it runs; `mlane index` indexes on demand.
 
 ## What leaves the machine
 
@@ -92,6 +111,8 @@ it locally. Learning sends the text it reads to the model of the agent you choos
 
 - `crates/memory-core`: the database, search, and the agents' tools, with no UI.
 - `crates/memory-service`: the embedding model, the extractor and the background service.
+- `crates/memory-daemon`: `memory-laned`, which runs the service behind the tray icon.
+- `crates/memory-client`: how the other programs talk to the daemon.
 - `crates/memory-cli`: `mlane`, the command line and the MCP server.
 - `crates/memory-lane`: the desktop app (egui/eframe on wgpu).
 

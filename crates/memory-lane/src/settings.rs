@@ -1,15 +1,91 @@
-//! A project's settings.
+//! The settings of a project, and those of the app.
 
-use eframe::egui::{DragValue, RichText, TextEdit, Ui};
+use eframe::egui::{self, DragValue, RichText, TextEdit, Ui};
+use memory_client::Ask;
 use memory_core::memory::Agent;
-use memory_service::extract::Runner;
 
 use crate::activity::agent_and_model;
-use crate::app::{Action, App};
+use crate::app::{Action, App, idle};
 use crate::theme;
 use crate::widgets::{card, confirm, dim, title, warn};
 
 impl App {
+    /// What holds for every project.
+    pub fn app_settings(&mut self, ui: &mut Ui, todo: &mut Vec<Action>) {
+        card(ui, |ui| {
+            title(ui, "Background service");
+            dim(
+                ui,
+                "It indexes documents, learns and searches by meaning, also while this window is \
+                 closed. Its icon is in the system tray.",
+            );
+            let Some(state) = self.link.state() else {
+                if self.link.starting() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        dim(ui, "Starting");
+                    });
+                    return;
+                }
+                warn(
+                    ui,
+                    self.link
+                        .error()
+                        .unwrap_or_else(|| "It is not running.".into()),
+                );
+                if ui.button("Start it").clicked() {
+                    todo.push(Action::StartDaemon);
+                }
+                return;
+            };
+            if let Some(error) = &state.error {
+                warn(ui, error.as_str());
+            }
+            let doing = if state.paused { "Paused" } else { idle(&state) };
+            ui.label(format!("{doing} · ${:.2} spent today", state.spent));
+            ui.add_space(4.0);
+            let mut paused = state.paused;
+            if ui
+                .checkbox(&mut paused, "Pause background work")
+                .on_hover_text(
+                    "No indexing and no learning until you resume. What is being read is \
+                     finished first. Searches go on.",
+                )
+                .clicked()
+            {
+                todo.push(Action::Daemon(Ask::Pause { on: paused }));
+            }
+            let mut at_login = state.at_login == Some(true);
+            if ui
+                .add_enabled(
+                    state.at_login.is_some(),
+                    egui::Checkbox::new(&mut at_login, "Start at login"),
+                )
+                .clicked()
+            {
+                todo.push(Action::Daemon(Ask::AtLogin { on: at_login }));
+            }
+            ui.add_space(4.0);
+            if ui
+                .button("Stop it")
+                .on_hover_text("A run that goes on is stopped too.")
+                .clicked()
+            {
+                todo.push(Action::Daemon(Ask::Quit));
+            }
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            title(ui, "Search");
+            ui.horizontal(|ui| self.meaning(ui, todo));
+            dim(
+                ui,
+                "Finds what says the same in other words, for you and for agents. The model is \
+                 downloaded once (about 130 MB) and runs on this machine.",
+            );
+        });
+    }
+
     pub fn settings(&mut self, ui: &mut Ui, todo: &mut Vec<Action>) {
         let Some(project) = self.project().cloned() else {
             return;
@@ -98,9 +174,7 @@ impl App {
                 );
             });
             if self.edited.extract
-                && let Some(why) = self
-                    .programs
-                    .not_ready(self.edited.agent, &self.edited.model)
+                && let Some(why) = self.link.not_ready(self.edited.agent, &self.edited.model)
             {
                 warn(ui, why);
             }

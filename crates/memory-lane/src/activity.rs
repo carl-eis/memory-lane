@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 
 use eframe::egui::{self, ComboBox, DragValue, ProgressBar, RichText, ScrollArea, TextEdit, Ui};
 use memory_core::memory::{Agent, Job, JobState, Mode, Settings, day, now};
-use memory_service::extract::Runner;
 
 use crate::app::{Action, App};
 use crate::theme;
@@ -255,7 +254,7 @@ impl App {
                 chars / 4
             ),
         );
-        let not_ready = self.programs.not_ready(form.agent, &form.model);
+        let not_ready = self.link.not_ready(form.agent, &form.model);
         if let Some(why) = &not_ready {
             warn(ui, why);
         }

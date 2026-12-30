@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Keep a console window from flashing up when a program is started from the desktop app.
+/// Keep a console window from flashing up when a program is started from a program without one.
 pub fn quiet(command: &mut Command) {
     #[cfg(windows)]
     {

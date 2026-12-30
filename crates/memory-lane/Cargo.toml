@@ -7,8 +7,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+memory-client.workspace = true
 memory-core.workspace = true
-memory-service.workspace = true
 # The system's own dialogs, for folders and memory files.
 rfd = "0.18"
 # x11 and wayland are the Linux window backends, which `default-features = false` would
@@ -22,6 +22,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 jiff = "1"
 
 [dev-dependencies]
+# Indexes documents, which the daemon does otherwise.
+memory-service.workspace = true
 # Drives the window in tests, without one: finds widgets by their label and clicks them.
 egui_kittest = { version = "0.38", features = ["wgpu"] }
 serde_json.workspace = true

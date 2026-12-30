@@ -2,7 +2,9 @@
 resolver = "3"
 members = [
     "crates/memory-cli",
+    "crates/memory-client",
     "crates/memory-core",
+    "crates/memory-daemon",
     "crates/memory-lane",
     "crates/memory-service",
 ]
@@ -14,6 +16,7 @@ rust-version = "1.99"
 publish = false
 
 [workspace.dependencies]
+memory-client = { path = "crates/memory-client" }
 memory-core = { path = "crates/memory-core" }
 memory-service = { path = "crates/memory-service" }
 serde = { version = "1.0.230", features = ["derive"] }

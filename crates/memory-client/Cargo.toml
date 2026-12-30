@@ -1,0 +1,21 @@
+[package]
+name = "memory-client"
+description = "How programs talk to Memory Lane's daemon: the messages, and a client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+memory-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Named pipes on Windows, Unix sockets elsewhere.
+interprocess = "2.4"
+
+[target.'cfg(windows)'.dependencies]
+# Keeps this program's output from being held open by one it starts.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[lints]
+workspace = true

@@ -26,6 +26,8 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "BSL-1.0",
+    "0BSD",
+    "Unlicense",
 ]
 confidence-threshold = 0.9
 exceptions = [

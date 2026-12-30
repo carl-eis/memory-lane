@@ -8,11 +8,11 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{self, Button, Color32, Frame, Label, Margin, RichText, ScrollArea, Sense, Ui};
+use memory_client::{Ask, Model, State as Doing};
 use memory_core::memory::transfer::Export;
 use memory_core::memory::{
     Embedder, Found, Job, JobState, Kind, NewRecord, Origin, Query, Record, Run, Settings, State,
@@ -20,13 +20,11 @@ use memory_core::memory::{
 };
 use memory_core::tasks::{Task, today};
 use memory_core::{GLOBAL, Memory, Project};
-use memory_service::embed;
-use memory_service::extract::Programs;
-use memory_service::service::{Service, Status};
 
 use crate::activity::Ingest;
 use crate::board::{self, Act, Board, ENDINGS};
 use crate::detail::Draft;
+use crate::link::Link;
 use crate::theme;
 use crate::widgets::{dim, title, warn};
 
@@ -51,10 +49,11 @@ impl Page {
             (Page::Activity, "Activity"),
             (Page::Settings, "Settings"),
         ];
-        if matches!(scope, Scope::All | Scope::Project(GLOBAL)) {
-            &PAGES[..2]
-        } else {
-            &PAGES
+        match scope {
+            // The settings there are the app's.
+            Scope::All => &[PAGES[0], PAGES[1], PAGES[3]],
+            Scope::Project(GLOBAL) => &PAGES[..2],
+            Scope::Project(_) => &PAGES,
         }
     }
 }
@@ -101,6 +100,9 @@ pub enum Action {
     AddImages(i64, Vec<PathBuf>),
     /// A change on the board.
     Board(Act),
+    /// Ask the background service for something.
+    Daemon(Ask),
+    StartDaemon,
 }
 
 /// What was read from the database for the selected scope.
@@ -119,19 +121,13 @@ pub struct Data {
     pub documents: Vec<(String, i64, usize, usize)>,
 }
 
-/// The model for search by meaning.
-pub enum Model {
-    Off,
-    Loading(Receiver<Result<Arc<dyn Embedder>, String>>),
-    Ready(Arc<dyn Embedder>),
-    Failed(String),
-}
-
 pub struct App {
     memory: Memory,
-    service: Service,
-    pub programs: Programs,
-    pub model: Model,
+    pub link: Link,
+    /// The model that the list was searched with.
+    model: Model,
+    /// Whether search by meaning is on.
+    pub meaning: bool,
     pub scope: Scope,
     pub page: Page,
     pub data: Data,
@@ -162,17 +158,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, file: &Path, programs: Programs) -> io::Result<Self> {
+    pub fn new(file: &Path, link: Link) -> io::Result<Self> {
         let memory = Memory::open(file, GLOBAL)?;
-        let wake = ctx.clone();
-        let service = Service::start(file, Arc::new(programs.clone()), move || {
-            wake.request_repaint();
-        })?;
         let mut app = Self {
             memory,
-            service,
-            programs,
+            link,
             model: Model::Off,
+            meaning: false,
             scope: Scope::All,
             page: Page::Memories,
             data: Data::default(),
@@ -194,9 +186,6 @@ impl App {
             said: None,
             dialog: Arc::default(),
         };
-        if app.memory.db().meaning() {
-            app.load_model(ctx);
-        }
         app.read()?;
         Ok(app)
     }
@@ -221,27 +210,11 @@ impl App {
         &self.memory
     }
 
-    fn embedder(&self) -> Option<&dyn Embedder> {
-        match &self.model {
-            Model::Ready(model) => Some(model.as_ref()),
-            _ => None,
-        }
-    }
-
-    fn load_model(&mut self, ctx: &egui::Context) {
-        let (tx, rx) = mpsc::channel();
-        let wake = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(embed::load());
-            wake.request_repaint();
-        });
-        self.model = Model::Loading(rx);
-    }
-
     /// Read what the window shows.
     fn read(&mut self) -> io::Result<()> {
         self.version = self.memory.db().data_version()?;
         self.stale = false;
+        self.meaning = self.memory.db().meaning();
         self.data.projects = self.memory.db().projects()?;
         self.data.counts = self.memory.db().memory_counts()?;
         self.data.tasks = self.memory.db().task_counts()?;
@@ -299,7 +272,7 @@ impl App {
                     limit: 60,
                     ..Query::default()
                 },
-                self.embedder(),
+                self.link.embedder().as_ref().map(|e| e as &dyn Embedder),
             )?;
             let mut shown = Vec::new();
             for hit in hits {
@@ -423,7 +396,7 @@ impl App {
                 let project = self.memory.db().add_project(&folder)?;
                 self.data.projects = self.memory.db().projects()?;
                 self.carry_out(Action::Go(Scope::Project(project.id)), ctx)?;
-                self.service.poke();
+                self.link.poke();
             }
             Action::Rename(id, name) => self.memory.db().rename_project(id, &name)?,
             Action::RemoveProject(id) => {
@@ -433,28 +406,25 @@ impl App {
             }
             Action::Settings(settings) => {
                 self.memory.set_settings(&settings)?;
-                self.service.poke();
+                self.link.poke();
             }
             Action::Meaning(on) => {
                 self.memory.db().set_meaning(on)?;
-                if on {
-                    self.load_model(ctx);
-                } else {
-                    self.model = Model::Off;
-                    self.service.embedder(None);
-                }
+                self.link.poke();
             }
+            Action::Daemon(ask) => self.link.ask(&ask)?,
+            Action::StartDaemon => self.link.start(),
             Action::Start(job) => {
                 self.memory.add_job(&job)?;
                 self.ingest = None;
-                self.service.poke();
+                self.link.poke();
             }
             Action::JobState(id, state) => {
                 self.memory.change_job(id, |job| {
                     job.state = state;
                     job.error = None;
                 })?;
-                self.service.poke();
+                self.link.poke();
             }
             Action::JobBudget(id, more) => {
                 self.memory.change_job(id, |job| {
@@ -462,7 +432,7 @@ impl App {
                     job.state = JobState::Extracting;
                     job.error = None;
                 })?;
-                self.service.poke();
+                self.link.poke();
             }
             Action::Undo(id) => {
                 let kept = self.memory.undo_job(id)?.len();
@@ -531,7 +501,12 @@ impl App {
                 self.draft = Some(draft);
                 return Err(io::Error::other("A memory has 8 to 600 characters."));
             }
-            self.memory.edit(id, text, &draft.why, self.embedder())?;
+            self.memory.edit(
+                id,
+                text,
+                &draft.why,
+                self.link.embedder().as_ref().map(|e| e as &dyn Embedder),
+            )?;
             self.memory.set_things(id, &about)?;
             self.draft = None;
             return Ok(());
@@ -545,7 +520,11 @@ impl App {
             about,
             ..NewRecord::default()
         };
-        match self.memory.remember(&new, &|_| true, self.embedder())? {
+        match self.memory.remember(
+            &new,
+            &|_| true,
+            self.link.embedder().as_ref().map(|e| e as &dyn Embedder),
+        )? {
             Ok(written) => {
                 self.selected = Some(written.id());
                 self.draft = None;
@@ -577,16 +556,11 @@ impl App {
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
-        if let Model::Loading(rx) = &self.model
-            && let Ok(loaded) = rx.try_recv()
-        {
-            self.model = match loaded {
-                Ok(model) => {
-                    self.service.embedder(Some(Arc::clone(&model)));
-                    Model::Ready(model)
-                }
-                Err(why) => Model::Failed(why),
-            };
+        // What was found by words alone is looked for again once the model is there.
+        let model = self.link.state().map(|s| s.model).unwrap_or_default();
+        if model != self.model {
+            self.model = model;
+            self.stale = true;
         }
         let asked = self.dialog.lock().ok().and_then(|mut slot| slot.take());
         if let Some(action) = asked {
@@ -629,7 +603,7 @@ impl App {
                     .fill(theme::BAR)
                     .inner_margin(Margin::symmetric(14, 6)),
             )
-            .show(ui, |ui| self.status_line(ui));
+            .show(ui, |ui| self.status_line(ui, &mut todo));
         egui::Panel::left("projects")
             .default_size(220.0)
             .size_range(160.0..=400.0)
@@ -678,6 +652,8 @@ impl App {
                             ui.set_max_width(820.0);
                             if self.page == Page::Activity {
                                 self.activity(ui, &mut todo);
+                            } else if self.scope == Scope::All {
+                                self.app_settings(ui, &mut todo);
                             } else {
                                 self.settings(ui, &mut todo);
                             }
@@ -772,8 +748,8 @@ impl App {
     }
 
     /// The switch of search by meaning, which is the app's, not one project's.
-    fn meaning(&self, ui: &mut Ui, todo: &mut Vec<Action>) {
-        let mut on = !matches!(self.model, Model::Off);
+    pub fn meaning(&self, ui: &mut Ui, todo: &mut Vec<Action>) {
+        let mut on = self.meaning;
         let hover = "Also find memories that say the same in other words. It uses a small model \
                      on this machine, downloaded once (about 130 MB). Nothing is sent anywhere.";
         if ui
@@ -784,46 +760,87 @@ impl App {
             todo.push(Action::Meaning(on));
         }
         match &self.model {
-            Model::Loading(_) => {
+            Model::Loading => {
                 ui.spinner();
-                dim(
-                    ui,
-                    if embed::downloaded() {
-                        "Reading the model"
-                    } else {
-                        "Downloading the model"
-                    },
-                );
+                dim(ui, "Reading the model");
             }
-            Model::Failed(why) => {
+            Model::Downloading => {
+                ui.spinner();
+                dim(ui, "Downloading the model");
+            }
+            Model::Failed { why } => {
                 warn(ui, "The model could not be read").on_hover_text(why);
+                if ui.small_button("Try again").clicked() {
+                    todo.push(Action::Daemon(Ask::Poke));
+                }
             }
-            Model::Off | Model::Ready(_) => {}
+            Model::Off | Model::Ready { .. } => {}
         }
     }
 
-    /// What the background service is doing.
-    pub fn status(&self) -> Status {
-        self.service.status()
+    /// Come to the front when the tray's icon was clicked.
+    fn come_forward(&mut self, ctx: &egui::Context) {
+        let Some(tasks) = self.link.shown() else {
+            return;
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if tasks {
+            self.act(vec![Action::Go(Scope::All)], ctx);
+            self.show_tasks();
+        }
     }
 
-    fn status_line(&self, ui: &mut Ui) {
+    /// The tasks of all projects, which the tray's menu asks for.
+    pub fn show_tasks(&mut self) {
+        self.page = Page::Tasks;
+    }
+
+    fn status_line(&self, ui: &mut Ui, todo: &mut Vec<Action>) {
         ui.horizontal(|ui| {
-            let status = self.status();
+            let status = self.link.state();
             if let Some((said, error)) = &self.said {
                 ui.label(
                     RichText::new(said)
                         .font(theme::body(11.0))
                         .color(if *error { theme::RED } else { theme::GREEN }),
                 );
+                return;
+            }
+            let Some(status) = status else {
+                if self.link.starting() {
+                    dim(ui, "Starting the background service");
+                } else {
+                    let line = warn(ui, "The background service is not running");
+                    if let Some(why) = self.link.error() {
+                        line.on_hover_text(why);
+                    }
+                    if ui.small_button("Start").clicked() {
+                        todo.push(Action::StartDaemon);
+                    }
+                }
+                return;
+            };
+            if status.paused {
+                dim(ui, "Background work is paused");
+                if ui.small_button("Resume").clicked() {
+                    todo.push(Action::Daemon(Ask::Pause { on: false }));
+                }
             } else if let Some(error) = &status.error {
                 warn(ui, error.as_str());
-            } else if status.doing.is_empty() {
-                dim(ui, "Up to date");
             } else {
-                dim(ui, status.doing.as_str());
+                dim(ui, idle(&status));
             }
         });
+    }
+}
+
+/// What the background service is doing, in a few words.
+pub fn idle(status: &Doing) -> &str {
+    if status.doing.is_empty() {
+        "Up to date"
+    } else {
+        &status.doing
     }
 }
 
@@ -871,6 +888,11 @@ pub fn line(ui: &mut Ui, text: RichText) {
 }
 
 impl eframe::App for App {
+    /// Also called while the window is minimised, when nothing is drawn.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.come_forward(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }

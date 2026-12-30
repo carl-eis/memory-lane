@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use memory_core::Db;
 use memory_core::tools::{Ctx, tools_for};
-use memory_service::embed::WhenOn;
 use serde_json::{Value, json};
+
+use crate::model::Shared;
 
 /// The versions of the protocol this server speaks, newest first.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -27,7 +28,7 @@ pub struct Server {
     agent: String,
     session: Option<String>,
     run: Option<i64>,
-    model: WhenOn,
+    model: Shared,
 }
 
 impl Server {
@@ -38,7 +39,7 @@ impl Server {
             agent: "agent".into(),
             session,
             run,
-            model: WhenOn::default(),
+            model: Shared::new(file),
         }
     }
 

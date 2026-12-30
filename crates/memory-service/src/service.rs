@@ -1,7 +1,7 @@
-//! The background service of the desktop app: one thread that keeps every project's
+//! The background service of the daemon: one thread that keeps every project's
 //! documents cut and indexed, gives texts their vectors, and runs the extractor.
 //!
-//! Only one runs at a time on a machine, whatever number of windows is open: the extractor
+//! Only one runs at a time on a machine, whatever number of daemons there is: the extractor
 //! spends money, and must not read a document twice.
 
 use std::collections::HashMap;
@@ -38,7 +38,7 @@ enum Msg {
     Poke,
 }
 
-/// What the service is doing, for the window.
+/// What the service is doing, for the daemon.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     /// In a few words; empty when idle.
@@ -116,7 +116,7 @@ impl Service {
 impl Drop for Service {
     fn drop(&mut self) {
         // The thread ends when nobody can send to it. It is waited for, so that a run is
-        // stopped and written down before the app is gone.
+        // stopped and written down before the daemon is gone.
         self.tx = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -213,7 +213,7 @@ impl Worker {
             if lock.is_none() {
                 lock = self.lock();
                 if lock.is_none() {
-                    self.say("Another window does the background work");
+                    self.say("Another Memory Lane does the background work");
                     wait = Duration::from_secs(5);
                     continue;
                 }
@@ -282,6 +282,11 @@ impl Worker {
     /// One round of work. `true` when there is more to do at once.
     fn tick(&mut self) -> io::Result<bool> {
         let mut memory = Memory::open(&self.file, GLOBAL)?;
+        // Asked before each step, so that a pause waits for one run at most.
+        if memory.db().paused() {
+            self.say("");
+            return Ok(false);
+        }
         let projects = self.projects()?;
         if self.look_at.is_none_or(|at| Instant::now() >= at) {
             for (project, root) in &projects {
@@ -848,6 +853,25 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_done_while_it_is_paused() {
+        let root = project("paused", &["a.md"]);
+        let memory = open(&root).unwrap();
+        memory.db().set_paused(true).unwrap();
+        let service = start(&root, Fake::default());
+        let id = add_job(&memory, &["a.md"], None);
+        service.poke();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(memory.documents().unwrap().is_empty());
+        assert_eq!(state(&memory, id), JobState::Queued);
+        memory.db().set_paused(false).unwrap();
+        service.poke();
+        let memory = wait_for(&root, |m| state(m, id) == JobState::Done);
+        assert_eq!(memory.documents().unwrap().len(), 1);
+        drop((service, memory));
+        clear(&root);
+    }
+
+    #[test]
     fn a_cancelled_job_and_a_closed_app_stop_the_run() {
         let hangs = || Fake {
             hangs: true,
@@ -915,7 +939,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(second.status().doing.contains("Another window"));
+        assert!(second.status().doing.contains("Another Memory Lane"));
         first.poke();
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(

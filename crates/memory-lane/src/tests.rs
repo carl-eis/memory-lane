@@ -5,15 +5,16 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use memory_client::{Model, State as Doing};
 use memory_core::memory::State;
 use memory_core::tasks::today;
 use memory_core::testing::{clear, db, scratch, write};
 use memory_core::tools::Ctx;
 use memory_core::{Db, GLOBAL, Memory};
-use memory_service::extract::Programs;
 use serde_json::json;
 
 use crate::app::{App, Page, Scope};
+use crate::link::Link;
 use crate::theme;
 
 /// A project folder with two documents and some memories, as an agent would leave them.
@@ -77,7 +78,7 @@ fn harness(file: &Path) -> Harness<'static, App> {
                 }
                 app.draw(ui);
             },
-            App::new(&egui::Context::default(), &file, Programs::default()).unwrap(),
+            App::new(&file, Link::none(&file)).unwrap(),
         );
     settle(&mut harness);
     harness
@@ -196,29 +197,26 @@ fn the_other_pages_show_the_project() {
     let mut ui = harness(&file);
     ui.get_by_label("harbour 2").click();
     settle(&mut ui);
-    for _ in 0..100 {
-        if !ui.state().data.documents.is_empty() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        settle(&mut ui);
-    }
+    let project = Db::open(&file).unwrap().find_project(&root).unwrap();
+    let mut memory = Memory::open(&file, project.unwrap().id).unwrap();
+    memory_service::index(&mut memory, &root).unwrap();
+    drop(memory);
+    settle(&mut ui);
     ui.state_mut().search = "rows".into();
     ui.state_mut().find().unwrap();
     settle(&mut ui);
     assert!(
         !ui.state().passages.is_empty(),
-        "{:?} {:?} {:?}",
+        "{:?} {:?}",
         ui.state().data.documents,
-        ui.state().data.projects,
-        ui.state().status()
+        ui.state().data.projects
     );
     ui.get_by_label("In the documents");
     shot(&mut ui, "search");
 
     click(&mut ui, "Activity");
     click(&mut ui, "Read documents with an agent…");
-    ui.get_by_label("Claude Code was not found on this machine.");
+    ui.get_by_label("Nothing is read while the background service is not running.");
     shot(&mut ui, "activity");
 
     click(&mut ui, "Settings");
@@ -457,6 +455,42 @@ fn the_search_of_memories_finds_tasks() {
     shot(&mut ui, "search-tasks");
     click(&mut ui, "Page every list endpoint");
     assert_eq!(ui.state().board.open, Some(id));
+    drop(ui);
+    clear(root.parent().unwrap());
+}
+
+#[test]
+fn the_apps_settings_show_the_background_service() {
+    let (root, file) = filled("ui-daemon");
+    let mut ui = harness(&file);
+    ui.get_by_label("The background service is not running");
+    click(&mut ui, "Settings");
+    ui.get_by_label("It is not running.");
+    ui.get_by_label("Start it");
+    ui.state().link.put(Doing {
+        doing: "Reading docs/api.md · harbour".into(),
+        spent: 0.12,
+        model: Model::Loading,
+        at_login: Some(false),
+        ..Doing::default()
+    });
+    settle(&mut ui);
+    ui.get_by_label("Reading docs/api.md · harbour · $0.12 spent today");
+    ui.get_by_label("Reading the model");
+    shot(&mut ui, "app-settings");
+    ui.state().link.put(Doing {
+        paused: true,
+        ..Doing::default()
+    });
+    settle(&mut ui);
+    ui.get_by_label("Background work is paused");
+    // The switch is kept in the database, where the background service sees it.
+    click(&mut ui, "Search by meaning");
+    assert!(Db::open(&file).unwrap().meaning());
+    // One project's settings are its own.
+    ui.get_by_label("harbour 2").click();
+    settle(&mut ui);
+    ui.get_by_label("Learning in the background");
     drop(ui);
     clear(root.parent().unwrap());
 }

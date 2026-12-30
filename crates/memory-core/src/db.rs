@@ -162,4 +162,14 @@ impl Db {
     pub fn set_meaning(&self, on: bool) -> io::Result<()> {
         self.set_app_setting("meaning", if on { "on" } else { "off" })
     }
+
+    /// Whether the user put off the background work: indexing, vectors and learning.
+    pub fn paused(&self) -> bool {
+        self.app_setting("paused")
+            .is_ok_and(|v| v.as_deref() == Some("on"))
+    }
+
+    pub fn set_paused(&self, on: bool) -> io::Result<()> {
+        self.set_app_setting("paused", if on { "on" } else { "off" })
+    }
 }

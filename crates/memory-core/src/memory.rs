@@ -2515,6 +2515,15 @@ impl Memory {
             .sum())
     }
 
+    /// What all runs of the extractor, of every project and job, have spent since `since`.
+    pub fn spent_everywhere(&self, since: i64) -> io::Result<f64> {
+        Ok(self
+            .runs_where("WHERE at >= ?1", &[&since])?
+            .iter()
+            // The sum of nothing is -0.0.
+            .fold(0.0, |sum, run| sum + run.cost))
+    }
+
     pub fn counts(&self) -> io::Result<Counts> {
         let mut counts = Counts::default();
         let conn = self.db.conn();
@@ -3195,6 +3204,16 @@ mod tests {
         assert!((memory.spent_since(0).unwrap() - 0.25).abs() < 1e-9);
         assert_eq!(memory.run(run).unwrap().unwrap().source, "docs/ART.md");
         assert!(memory.spent_since(now() + 10).unwrap() < 1e-9);
+        assert_eq!(
+            memory.spent_everywhere(0).unwrap(),
+            memory.spent_since(0).unwrap()
+        );
+        assert!(
+            memory
+                .spent_everywhere(now() + 10)
+                .unwrap()
+                .is_sign_positive()
+        );
 
         let mut settings = memory.settings();
         assert!(!settings.extract && settings.origins);

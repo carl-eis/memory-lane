@@ -12,13 +12,23 @@ description = "Build the workspace (add --release for a release build)"
 run = "cargo build --workspace"
 
 [tasks.release]
-description = "Build the release binaries: target/release/memory-lane and mlane"
+description = "Build the release binaries: memory-lane, memory-laned and mlane, in target/release"
 run = "cargo build --workspace --release"
 
 [tasks.run]
 description = "Open Memory Lane"
-# The app starts `mlane`, which must be beside it, for the extractor.
-run = ["cargo build -p memory-cli", "cargo run -p memory-lane --"]
+# The app starts the daemon, `memory-laned`, which starts `mlane` for the extractor. Both must
+# be beside it. A daemon that still runs is stopped first: it would be the old one, and
+# Windows does not let its file be replaced.
+run = [
+  "cargo run -q -p memory-cli -- daemon stop",
+  "cargo build -p memory-daemon",
+  "cargo run -p memory-lane --",
+]
+
+[tasks.stop]
+description = "Stop the daemon, which `mise run run` started. Its file cannot be replaced while it runs"
+run = "cargo run -q -p memory-cli -- daemon stop"
 
 [tasks.mlane]
 description = "Run the command line, e.g. `mise run mlane recall paging`"

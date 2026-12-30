@@ -75,6 +75,12 @@ pub fn today() -> Date {
     jiff::ZonedDateTime::now().date()
 }
 
+/// When the day began where the user is, in seconds.
+pub fn midnight() -> i64 {
+    let now = jiff::ZonedDateTime::now();
+    now.start_of_day().unwrap_or(now).timestamp().as_second()
+}
+
 /// A day as `2026-12-31`.
 pub fn parse_date(text: &str) -> Result<Date, String> {
     text.trim()

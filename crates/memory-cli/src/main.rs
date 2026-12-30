@@ -2,18 +2,22 @@
 //! line on standard error and exit code 1.
 
 mod mcp;
+mod model;
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use memory_client::{Ask, Daemon, SOON};
 use memory_core::memory::transfer::Export;
 use memory_core::memory::{Kind, State};
 use memory_core::tools::{Ctx, record_json};
 use memory_core::turns::{self, Turn};
 use memory_core::{Db, GLOBAL, Memory, Project, db, git};
 use memory_service::embed;
+
+use model::Shared;
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -151,6 +155,11 @@ enum Command {
     Meaning {
         #[arg(value_parser = ["on", "off", "status"], default_value = "status")]
         state: String,
+    },
+    /// The background service: start, stop, pause, resume or status
+    Daemon {
+        #[arg(value_parser = ["start", "stop", "pause", "resume", "status"], default_value = "status")]
+        what: String,
     },
     /// Record a finished turn of an agent, given as JSON on standard input
     Turn,
@@ -377,6 +386,34 @@ fn kind(text: &str) -> Result<String, String> {
         .ok_or_else(|| format!("one of: {}", Kind::ALL.map(Kind::key).join(", ")))
 }
 
+/// Start, stop or ask the background service. `status` starts none.
+fn daemon(file: &Path, what: &str) -> io::Result<Value> {
+    match what {
+        "start" => {
+            memory_client::ensure(file)?;
+        }
+        "stop" => return Ok(json!({"running": false, "stopped": memory_client::stop(file)?})),
+        "pause" | "resume" => {
+            // Kept in the database, where a daemon that starts later finds it.
+            Db::open(file)?.set_paused(what == "pause")?;
+        }
+        _ => {}
+    }
+    let paused = Db::open(file)?.paused();
+    let daemon = Daemon::new(file);
+    if matches!(what, "pause" | "resume") {
+        // Without one there is nobody to tell.
+        let _ = daemon.ask(&Ask::Poke, SOON);
+    }
+    let Ok(state) = daemon.state() else {
+        return Ok(json!({"running": false, "paused": paused}));
+    };
+    let mut out = serde_json::to_value(state)?;
+    out["running"] = json!(true);
+    out["paused"] = json!(paused);
+    Ok(out)
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(Value::Null) => ExitCode::SUCCESS,
@@ -451,7 +488,7 @@ fn run(cli: Cli) -> Result<Value, String> {
         Memory::on(db, project.id).map_err(said)
     };
     let tool = |name: &str, args: Value| -> Result<Value, String> {
-        let model = embed::WhenOn::default().get(&open()?);
+        let model = Shared::new(&file).get(&open()?);
         Ctx {
             file: &file,
             folder: &folder,
@@ -555,7 +592,7 @@ fn run(cli: Cli) -> Result<Value, String> {
                 .ok_or("the global memories have no documents")?;
             let new = memory_service::index(&mut memory, &root).map_err(said)?;
             let mut embedded = 0;
-            if let Some(model) = embed::WhenOn::default().get(memory.db()) {
+            if let Some(model) = Shared::new(&file).get(memory.db()) {
                 loop {
                     let (done, left) = memory.embed_missing(model.as_ref(), 32).map_err(said)?;
                     embedded += done;
@@ -636,6 +673,7 @@ fn run(cli: Cli) -> Result<Value, String> {
             Ok(json!({"meaning": if db.meaning() { "on" } else { "off" },
                 "model_downloaded": embed::downloaded()}))
         }
+        Command::Daemon { what } => daemon(&file, &what).map_err(said),
         Command::Turn => {
             // A run of the extractor is not work on the project.
             if std::env::var_os("MEMORY_LANE_EXTRACTOR").is_some() {
