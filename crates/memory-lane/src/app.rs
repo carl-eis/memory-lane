@@ -1,4 +1,4 @@
-//! The window: projects at the left, and the memories, the activity or the settings of the
+//! The window: projects at the left, and the memories, tasks, activity or settings of the
 //! selected one beside them.
 //!
 //! The database is read on this thread: it is a local file and a page is a few queries. It
@@ -18,12 +18,14 @@ use memory_core::memory::{
     Embedder, Found, Job, JobState, Kind, NewRecord, Origin, Query, Record, Run, Settings, State,
     Thing,
 };
+use memory_core::tasks::{Task, today};
 use memory_core::{GLOBAL, Memory, Project};
 use memory_service::embed;
 use memory_service::extract::Programs;
 use memory_service::service::{Service, Status};
 
 use crate::activity::Ingest;
+use crate::board::{self, Act, Board, ENDINGS};
 use crate::detail::Draft;
 use crate::theme;
 use crate::widgets::{dim, title, warn};
@@ -35,8 +37,26 @@ const LOOK: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Memories,
+    Tasks,
     Activity,
     Settings,
+}
+
+impl Page {
+    /// The pages of a scope. What an agent reads and learns belongs to one project.
+    fn of(scope: Scope) -> &'static [(Self, &'static str)] {
+        const PAGES: [(Page, &str); 4] = [
+            (Page::Memories, "Memories"),
+            (Page::Tasks, "Tasks"),
+            (Page::Activity, "Activity"),
+            (Page::Settings, "Settings"),
+        ];
+        if matches!(scope, Scope::All | Scope::Project(GLOBAL)) {
+            &PAGES[..2]
+        } else {
+            &PAGES
+        }
+    }
 }
 
 /// Whose memories are shown.
@@ -70,6 +90,17 @@ pub enum Action {
     Forget,
     Export(PathBuf),
     Import(PathBuf),
+    /// Show a task in its window.
+    OpenTask(i64),
+    /// Show a memory on its page.
+    OpenMemory(i64),
+    /// Write a memory about something, in this project.
+    Remember(i64, Thing),
+    /// Pick image files for a task, and add them.
+    PickImages(i64),
+    AddImages(i64, Vec<PathBuf>),
+    /// A change on the board.
+    Board(Act),
 }
 
 /// What was read from the database for the selected scope.
@@ -77,6 +108,8 @@ pub enum Action {
 pub struct Data {
     pub projects: Vec<Project>,
     pub counts: HashMap<i64, usize>,
+    /// The open tasks of each project.
+    pub tasks: HashMap<i64, usize>,
     pub records: Vec<Record>,
     pub settings: Settings,
     pub jobs: Vec<Job>,
@@ -113,6 +146,9 @@ pub struct App {
     /// The records of the search or the filters, in order, and the passages found.
     pub shown: Vec<Record>,
     pub passages: Vec<Found>,
+    /// The tasks the search found.
+    pub found_tasks: Vec<Task>,
+    pub board: Board,
     pub selected: Option<i64>,
     pub draft: Option<Draft>,
     pub ingest: Option<Ingest>,
@@ -148,6 +184,8 @@ impl App {
             history: false,
             shown: Vec::new(),
             passages: Vec::new(),
+            found_tasks: Vec::new(),
+            board: Board::default(),
             selected: None,
             draft: None,
             ingest: None,
@@ -206,6 +244,7 @@ impl App {
         self.stale = false;
         self.data.projects = self.memory.db().projects()?;
         self.data.counts = self.memory.db().memory_counts()?;
+        self.data.tasks = self.memory.db().task_counts()?;
         if self.project().is_none() {
             // The project was removed, here or by another program.
             self.scope = Scope::All;
@@ -229,6 +268,8 @@ impl App {
                 self.data.documents = self.memory.documents()?;
             }
         }
+        self.board
+            .read(&self.memory, &self.data.projects, self.scope)?;
         self.find()
     }
 
@@ -240,6 +281,7 @@ impl App {
                 && self.about.as_ref().is_none_or(|t| r.about.contains(t))
         };
         let mut passages = Vec::new();
+        let mut tasks = Vec::new();
         let shown = if self.search.trim().is_empty() {
             self.data
                 .records
@@ -265,6 +307,7 @@ impl App {
                     Found::Record(record) if keep(&record) => shown.push(*record),
                     Found::Record(_) => {}
                     passage @ Found::Passage { .. } => passages.push(passage),
+                    Found::Task(task) => tasks.push(*task),
                 }
             }
             // Agents never get a dismissed memory back, so the search leaves them out.
@@ -289,12 +332,15 @@ impl App {
             // Filters are for memories; a passage has no kind.
             if self.kind.is_some() || self.about.is_some() {
                 passages.clear();
+                tasks.clear();
             }
             passages.truncate(8);
+            tasks.truncate(8);
             shown
         };
         self.shown = shown;
         self.passages = passages;
+        self.found_tasks = tasks;
         Ok(())
     }
 
@@ -312,12 +358,13 @@ impl App {
                     self.about = None;
                     self.ingest = None;
                     self.draft = None;
+                    self.board.leave(&self.memory);
                     // The settings page is filled again from the project.
                     self.data.settings = Settings::default();
                     self.edited = Settings::default();
                     self.name = self.project().map(|p| p.name.clone()).unwrap_or_default();
                 }
-                if self.project().is_none_or(Project::is_global) {
+                if !Page::of(scope).iter().any(|(page, _)| *page == self.page) {
                     self.page = Page::Memories;
                 }
             }
@@ -325,7 +372,41 @@ impl App {
                 self.selected = Some(id);
                 self.draft = None;
             }
-            Action::About(thing) => self.about = thing,
+            Action::About(thing) => {
+                self.about = thing;
+                self.page = Page::Memories;
+            }
+            Action::Board(act) => act(&self.memory, &mut self.board)?,
+            Action::OpenTask(id) => {
+                let task = self
+                    .memory
+                    .db()
+                    .task(id)?
+                    .ok_or_else(|| io::Error::other("The task was deleted."))?;
+                if self.scope != Scope::All && self.scope != Scope::Project(task.project) {
+                    self.carry_out(Action::Go(Scope::Project(task.project)), ctx)?;
+                }
+                self.page = Page::Tasks;
+                self.board.show(&self.memory, id);
+            }
+            Action::OpenMemory(id) => {
+                self.page = Page::Memories;
+                self.carry_out(Action::Select(id), ctx)?;
+            }
+            Action::Remember(project, thing) => {
+                self.carry_out(Action::Go(Scope::Project(project)), ctx)?;
+                self.page = Page::Memories;
+                self.selected = None;
+                self.draft = Some(Draft::about(thing));
+            }
+            Action::PickImages(id) => self.ask(ctx, move || {
+                rfd::FileDialog::new()
+                    .set_title("Add images to the task")
+                    .add_filter("Images", &ENDINGS)
+                    .pick_files()
+                    .map(|files| Action::AddImages(id, files))
+            }),
+            Action::AddImages(id, files) => self.board.take_files(ctx, id, false, files),
             Action::Pin(id, on) => self.memory.pin(id, on)?,
             Action::Dismiss(id) => self.memory.dismiss(id)?,
             Action::Reopen(id) => self.memory.reopen(id)?,
@@ -347,8 +428,7 @@ impl App {
             Action::Rename(id, name) => self.memory.db().rename_project(id, &name)?,
             Action::RemoveProject(id) => {
                 self.memory.db().remove_project(id)?;
-                self.scope = Scope::All;
-                self.page = Page::Memories;
+                self.carry_out(Action::Go(Scope::All), ctx)?;
                 self.tell("The project was removed. Its folder was not touched.");
             }
             Action::Settings(settings) => {
@@ -419,8 +499,26 @@ impl App {
         Ok(())
     }
 
+    /// The things as they are, when every task among them is there.
+    fn known_tasks(&self, things: Vec<Thing>) -> Result<Vec<Thing>, String> {
+        for thing in things.iter().filter(|t| t.kind == "task") {
+            let id = thing.id.parse().unwrap_or(0);
+            if self
+                .memory
+                .db()
+                .task(id)
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                return Err(format!("There is no task {id}."));
+            }
+        }
+        Ok(things)
+    }
+
     fn save(&mut self, draft: Draft) -> io::Result<()> {
-        let about = match draft.things(self.memory.project()?.root.as_deref()) {
+        let things = draft.things(self.memory.project()?.root.as_deref());
+        let about = match things.and_then(|things| self.known_tasks(things)) {
             Ok(about) => about,
             Err(why) => {
                 self.draft = Some(draft);
@@ -494,6 +592,10 @@ impl App {
         if let Some(action) = asked {
             self.act(vec![action], ctx);
         }
+        match self.board.poll(&self.memory) {
+            Ok(changed) => self.stale |= changed,
+            Err(e) => self.said = Some((e.to_string(), true)),
+        }
         let changed = self
             .memory
             .db()
@@ -555,6 +657,19 @@ impl App {
                     .frame(Frame::new().fill(theme::BG))
                     .show(ui, |ui| self.list(ui, &mut todo));
             }
+            Page::Tasks => {
+                egui::CentralPanel::no_frame()
+                    .frame(Frame::new().fill(theme::BG))
+                    .show(ui, |ui| {
+                        let env = board::Env {
+                            projects: &self.data.projects,
+                            memory: &self.memory,
+                            scope: self.scope,
+                            today: today(),
+                        };
+                        self.board.ui(ui, &env, &mut todo);
+                    });
+            }
             Page::Activity | Page::Settings => {
                 egui::CentralPanel::no_frame()
                     .frame(Frame::new().fill(theme::BG).inner_margin(14))
@@ -594,8 +709,14 @@ impl App {
         ui.add_space(4.0);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            let all: usize = self.data.counts.values().sum();
-            if row(ui, "All memories", all, self.scope == Scope::All, None) {
+            // How many there are of what the page shows.
+            let counts = if self.page == Page::Tasks {
+                &self.data.tasks
+            } else {
+                &self.data.counts
+            };
+            let all: usize = counts.values().sum();
+            if row(ui, "All projects", all, self.scope == Scope::All, None) {
                 todo.push(Action::Go(Scope::All));
             }
             for project in &self.data.projects {
@@ -606,7 +727,7 @@ impl App {
                     Some(root) => root.display().to_string(),
                 };
                 let here = self.scope == Scope::Project(project.id);
-                let count = self.data.counts.get(&project.id).copied().unwrap_or(0);
+                let count = counts.get(&project.id).copied().unwrap_or(0);
                 if row(ui, &project.name, count, here, Some((&hover, missing))) {
                     todo.push(Action::Go(Scope::Project(project.id)));
                 }
@@ -629,27 +750,23 @@ impl App {
         ui.horizontal(|ui| {
             let name = self
                 .project()
-                .map_or("All memories", |p| p.name.as_str())
+                .map_or("All projects", |p| p.name.as_str())
                 .to_string();
             ui.label(
                 RichText::new(name)
                     .font(theme::strong(14.0))
                     .color(theme::TEXT),
             );
-            if self.project().is_some_and(|p| !p.is_global()) {
-                ui.add_space(8.0);
-                for (page, label) in [
-                    (Page::Memories, "Memories"),
-                    (Page::Activity, "Activity"),
-                    (Page::Settings, "Settings"),
-                ] {
-                    if ui.selectable_label(self.page == page, label).clicked() {
-                        self.page = page;
-                    }
+            ui.add_space(8.0);
+            for (page, label) in Page::of(self.scope) {
+                if ui.selectable_label(self.page == *page, *label).clicked() {
+                    self.page = *page;
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.meaning(ui, todo);
+                if self.page == Page::Memories {
+                    self.meaning(ui, todo);
+                }
             });
         });
     }

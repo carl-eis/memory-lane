@@ -1,20 +1,25 @@
 # Memory Lane
 
 A multi-purpose memory for coding agents, in Rust: a local database of memories, tools for
-agents to read and write it, and a desktop app to sort through memories and organise projects.
+agents to read and write it, a task board they share with you, and a desktop app to sort through
+memories, plan tasks and organise projects.
 
 - **Memories** are short statements of a kind: decision, rule, fact, preference, change, recipe,
   question, or what something is. Each can say why, and what it is about: files, documents,
   commits, web addresses or concepts. A memory that is no longer true is replaced, not lost.
 - **Projects** are folders. Memories in `Global` hold in all of them.
+- **Tasks** are cards on a board: one for each project with lanes of your own, and one that shows
+  what is open in all of them. A task has a description, a checklist, labels, a priority, a day it
+  is due, images and comments, and says what it is about. Tasks and memories link both ways.
 - **Documents** (a project's Markdown) are indexed, so that a search finds them too.
-- **Search** goes by words, and by meaning once that is turned on.
-- **Learning** (off until turned on, per project) has Claude Code or opencode read documents and
-  write down what matters, within a daily spend limit.
+- **Search** finds memories, tasks and passages by words, and by meaning once that is turned on.
+- **Learning** (off until turned on, per project) has Claude Code or opencode read documents
+  and tasks that are done, and write down what matters, within a daily spend limit.
 - **File origins** record which session and request a file came from. The plugins that report
   this are not built yet; until then `mlane turn` takes it by hand.
 
-Everything is in one SQLite file, `memory.db`, in `%APPDATA%\memory-lane` (Windows),
+Everything is in one SQLite file, `memory.db`, with the images of tasks in `task-images` beside
+it, in `%APPDATA%\memory-lane` (Windows),
 `~/Library/Application Support/memory-lane` (macOS) or `~/.local/share/memory-lane` (Linux).
 `MEMORY_LANE_DB` names another one.
 
@@ -50,10 +55,14 @@ Keep `mlane` beside `memory-lane`: the app starts it to give the extractor its t
 ```text
 mlane recall "how do we page lists"
 mlane remember rule "List endpoints return at most 100 rows." --about file:src/paging.rs
+mlane task add "Page the customers" --lane "To do" --priority high --due 2027-01-15
+mlane task comment 12 "It needs an index first."
 mlane --help
 ```
 
-`mlane mcp` is an MCP server with the tools `recall`, `remember` and `supersede`. For Claude Code:
+`mlane mcp` is an MCP server with the tools `recall`, `remember` and `supersede`, and `task_list`,
+`task_read`, `task_create`, `task_update` and `task_comment` for the board. Agents can do all with
+a task but delete it, and what they change is marked with their name. For Claude Code:
 
 ```text
 claude mcp add --scope user memory-lane -- /path/to/mlane mcp

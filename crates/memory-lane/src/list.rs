@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Frame, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, vec2};
 use memory_core::memory::{Found, Kind, day};
+use memory_core::tasks::Task;
 
 use crate::app::{Action, App, Scope, line};
 use crate::detail::Draft;
@@ -15,7 +16,7 @@ impl App {
         Frame::new()
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| self.filters(ui, todo));
-        if self.shown.is_empty() && self.passages.is_empty() {
+        if self.shown.is_empty() && self.passages.is_empty() && self.found_tasks.is_empty() {
             Frame::new().inner_margin(14).show(ui, |ui| {
                 let filtered =
                     !self.search.trim().is_empty() || self.kind.is_some() || self.about.is_some();
@@ -45,6 +46,15 @@ impl App {
                 self.row(ui, n, todo);
             }
             ui.add_space((count - last) as f32 * ROW);
+            if !self.found_tasks.is_empty() {
+                Frame::new().inner_margin(14).show(ui, |ui| {
+                    title(ui, "On the board");
+                    ui.add_space(6.0);
+                    for task in &self.found_tasks {
+                        self.found_task(ui, task, todo);
+                    }
+                });
+            }
             if !passages.is_empty() {
                 Frame::new().inner_margin(14).show(ui, |ui| {
                     title(ui, "In the documents");
@@ -74,7 +84,7 @@ impl App {
                     self.selected = None;
                 }
                 let search = TextEdit::singleline(&mut self.search)
-                    .hint_text("Search memories and documents")
+                    .hint_text("Search memories, tasks and documents")
                     .desired_width(f32::INFINITY);
                 changed |= ui.add(search).changed();
             });
@@ -163,12 +173,41 @@ impl App {
                     theme::LABEL,
                 ));
             }
-            let about: Vec<&str> = record.about.iter().map(|t| t.id.as_str()).collect();
+            let about: Vec<String> = record
+                .about
+                .iter()
+                .map(|t| {
+                    if t.kind == "task" {
+                        format!("task {}", t.id)
+                    } else {
+                        t.id.clone()
+                    }
+                })
+                .collect();
             line(ui, small(about.join("  "), theme::MUTED));
         });
         if response.clicked() {
             todo.push(Action::Select(record.id));
         }
+    }
+
+    /// A task the search found. A click opens it.
+    fn found_task(&self, ui: &mut Ui, task: &Task, todo: &mut Vec<Action>) {
+        let state = match (task.archived, task.done()) {
+            (true, _) => "archived",
+            (_, true) => "done",
+            _ => "open",
+        };
+        let mut place = format!("Task {} · {state}", task.id);
+        if self.scope == Scope::All {
+            place = format!("{} · {place}", self.project_name(task.project));
+        }
+        ui.horizontal(|ui| {
+            if ui.link(RichText::new(&task.title)).clicked() {
+                todo.push(Action::OpenTask(task.id));
+            }
+            dim(ui, place);
+        });
     }
 
     pub fn passage(&self, ui: &mut Ui, passage: &Found) {

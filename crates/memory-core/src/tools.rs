@@ -1,8 +1,10 @@
-//! The tools agents use: `recall`, `remember`, `supersede`, and `find_files` for the
-//! extractor. The MCP server and the CLI both answer with these.
+//! The tools agents use: `recall`, `remember` and `supersede`, those of the task board
+//! (`board`), and `find_files` for the extractor. The MCP server and the CLI both answer with these.
 //!
 //! What an agent says is a proposal: things it links to must exist, and
 //! [`Memory::remember`] refuses what is empty, repeated or dismissed.
+
+mod board;
 
 use std::path::{Path, PathBuf};
 
@@ -30,40 +32,48 @@ pub struct Ctx<'a> {
     pub run: Option<i64>,
 }
 
+/// Who has a tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offered {
+    Everyone,
+    /// The user's agents, not the extractor.
+    Agents,
+    Extractor,
+}
+
 /// One tool, as MCP describes it.
 pub struct Tool {
     pub name: &'static str,
     pub about: &'static str,
-    /// Only the extractor has it.
-    pub extractor: bool,
+    pub offered: Offered,
     /// It changes nothing.
     pub reads: bool,
     schema: fn() -> Value,
 }
 
-const ABOUT: &str = "Things it is about: file:<path>, doc:<path>, commit:<hash>, url:<address> \
-                     or concept:<name>. Paths are from the project's root";
+const ABOUT: &str = "Things it is about: file:<path>, doc:<path>, commit:<hash>, url:<address>, \
+                     concept:<name> or task:<id>. Paths are from the project's root";
 
 fn kinds() -> Value {
     json!(Kind::ALL.map(Kind::key))
 }
 
 /// Every tool. [`tools_for`] says which ones a server offers.
-pub const TOOLS: [Tool; 4] = [
+pub const TOOLS: [Tool; 9] = [
     Tool {
         name: "recall",
         about: "Search memory: what earlier sessions and the user recorded (decisions, rules, \
-                facts, preferences, recipes, open questions, changes) and passages of the \
-                project's documents. Use it before starting work and before making a choice \
+                facts, preferences, recipes, open questions, changes), passages of the \
+                project's documents, and tasks on the board. Use it before starting work and before making a choice \
                 that may have been made already. Searches this project and the global \
                 memories. Give `about` to raise what is linked to one thing; `about` alone \
                 lists that thing's memories.",
-        extractor: false,
+        offered: Offered::Everyone,
         reads: true,
         schema: || {
             json!({"type": "object", "properties": {
                 "query": {"type": "string", "description": "What to look for, in plain words"},
-                "about": {"type": "string", "description": "One thing: file:<path>, doc:<path>, commit:<hash>, url:<address> or concept:<name>"},
+                "about": {"type": "string", "description": "One thing: file:<path>, doc:<path>, commit:<hash>, url:<address>, concept:<name> or task:<id>"},
                 "history": {"type": "boolean", "description": "Also return memories that were replaced since"},
                 "all_projects": {"type": "boolean", "description": "Look in every project, not only this one"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "At most this many (default 12)"},
@@ -78,7 +88,7 @@ pub const TOOLS: [Tool; 4] = [
                 on their own. Never secrets, and nothing the code itself says or that is stale \
                 in days. Call `recall` first; when a memory says otherwise, use `supersede`. \
                 One that repeats a current memory is merged into it.",
-        extractor: false,
+        offered: Offered::Everyone,
         reads: false,
         schema: || {
             json!({"type": "object", "required": ["kind", "text"], "properties": {
@@ -97,7 +107,7 @@ pub const TOOLS: [Tool; 4] = [
         about: "Replace a memory that is no longer true: `old` is closed and kept as history, \
                 pointing at the new one. A pinned memory is not replaced: tell the user \
                 instead.",
-        extractor: false,
+        offered: Offered::Everyone,
         reads: false,
         schema: || {
             json!({"type": "object", "required": ["old", "kind", "text"], "properties": {
@@ -114,7 +124,7 @@ pub const TOOLS: [Tool; 4] = [
     Tool {
         name: "find_files",
         about: "Find files of the project whose path holds every word of `query`.",
-        extractor: true,
+        offered: Offered::Extractor,
         reads: true,
         schema: || {
             json!({"type": "object", "required": ["query"], "properties": {
@@ -122,11 +132,20 @@ pub const TOOLS: [Tool; 4] = [
             }})
         },
     },
+    board::LIST,
+    board::READ,
+    board::CREATE,
+    board::UPDATE,
+    board::COMMENT,
 ];
 
 /// The tools of a server for an agent, or for a run of the extractor.
 pub fn tools_for(extractor: bool) -> impl Iterator<Item = &'static Tool> {
-    TOOLS.iter().filter(move |t| extractor || !t.extractor)
+    TOOLS.iter().filter(move |t| match t.offered {
+        Offered::Everyone => true,
+        Offered::Agents => !extractor,
+        Offered::Extractor => extractor,
+    })
 }
 
 impl Tool {
@@ -168,7 +187,7 @@ pub fn record_json(record: &Record) -> Value {
     out
 }
 
-fn hit_json(hit: &Hit, project: &dyn Fn(i64) -> String) -> Value {
+fn hit_json(db: &Db, hit: &Hit, project: &dyn Fn(i64) -> String) -> Value {
     let mut out = match &hit.found {
         Found::Record(record) => {
             json!({"memory": record_json(record), "project": project(record.project)})
@@ -184,6 +203,11 @@ fn hit_json(hit: &Hit, project: &dyn Fn(i64) -> String) -> Value {
             let short: String = text.chars().take(1200).collect();
             json!({"passage": {"from": format!("{}:{}", source.0, source.1),
                 "heading": heading, "line": line, "text": short}, "project": project(*id)})
+        }
+        Found::Task(task) => {
+            let board = db.board(task.project).unwrap_or_default();
+            let name = project(task.project);
+            json!({"task": board::task_json(task, &board, &name), "project": name})
         }
     };
     out["found_by"] = json!(hit.how.label());
@@ -223,6 +247,9 @@ pub fn canon(root: Option<&Path>, thing: &Thing) -> Option<Thing> {
         .then(|| Thing::new("url", id)),
         "concept" => (!id.is_empty() && id.chars().count() <= 60)
             .then(|| Thing::new("concept", &id.to_lowercase())),
+        // Whether there is such a task is for the caller, who has the database.
+        "task" => (id.trim_start_matches('#').parse::<i64>().ok())
+            .map(|id| Thing::new("task", &id.to_string())),
         _ => None,
     }
 }
@@ -235,14 +262,20 @@ impl Ctx<'_> {
             .unwrap_or_else(|| self.folder.to_path_buf())
     }
 
-    fn thing(&self, root: Option<&Path>, text: &str) -> Result<Thing, String> {
+    fn thing(&self, db: &Db, root: Option<&Path>, text: &str) -> Result<Thing, String> {
         let thing = Thing::parse(text).ok_or_else(|| {
             format!(
                 "`{text}` is not a thing. Write `file:<path>`, `doc:<path>`, `commit:<hash>`, \
-                 `url:<address>` or `concept:<name>`."
+                 `url:<address>`, `concept:<name>` or `task:<id>`."
             )
         })?;
-        canon(root, &thing).ok_or_else(|| {
+        let known = canon(root, &thing);
+        if let Some(id) = known.as_ref().filter(|t| t.kind == "task").map(|t| &t.id)
+            && db.task(id.parse().unwrap_or(0)).map_err(said)?.is_none()
+        {
+            return Err(format!("There is no task {id}."));
+        }
+        known.ok_or_else(|| {
             if root.is_none() && matches!(thing.kind.as_str(), "file" | "doc") {
                 format!("`{text}`: a global memory is not about one project's file.")
             } else {
@@ -262,7 +295,7 @@ impl Ctx<'_> {
         let project = db.find_project(self.folder).map_err(said)?;
         let about = match text_of(args, "about") {
             "" => None,
-            text => Some(self.thing(Some(&self.root(project.as_ref())), text)?),
+            text => Some(self.thing(&db, Some(&self.root(project.as_ref())), text)?),
         };
         let flag = |name: &str| args.get(name).and_then(Value::as_bool).unwrap_or(false);
         let limit = args
@@ -289,7 +322,7 @@ impl Ctx<'_> {
         };
         if words.is_empty() {
             let thing = about.as_ref().ok_or("Give `query`, `about`, or both.")?;
-            let hits: Vec<Value> = memory
+            let mut hits: Vec<Value> = memory
                 .records_about(thing)
                 .map_err(said)?
                 .iter()
@@ -297,6 +330,19 @@ impl Ctx<'_> {
                 .take(limit)
                 .map(|r| json!({"memory": record_json(r), "project": name(r.project)}))
                 .collect();
+            if self.run.is_none() {
+                let tasks = memory.db().tasks(None).map_err(said)?;
+                let tasks = tasks
+                    .into_iter()
+                    .filter(|t| t.about.contains(thing) && (flag("history") || !t.archived))
+                    .filter(|t| t.project == GLOBAL || t.project == memory.project_id());
+                for task in tasks.take(limit.saturating_sub(hits.len())) {
+                    let board = memory.db().board(task.project).map_err(said)?;
+                    let name = name(task.project);
+                    hits.push(json!({"task": board::task_json(&task, &board, &name),
+                        "project": name}));
+                }
+            }
             return Ok(json!({"hits": hits}));
         }
         let hits = memory
@@ -306,13 +352,17 @@ impl Ctx<'_> {
                     about: about.as_ref(),
                     history: flag("history"),
                     everywhere: flag("all_projects"),
+                    // The extractor looks for memories that say the same.
+                    no_tasks: self.run.is_some(),
                     limit,
                     ..Query::default()
                 },
                 self.embedder,
             )
             .map_err(said)?;
-        Ok(json!({"hits": hits.iter().map(|h| hit_json(h, &name)).collect::<Vec<_>>()}))
+        Ok(
+            json!({"hits": hits.iter().map(|h| hit_json(memory.db(), h, &name)).collect::<Vec<_>>()}),
+        )
     }
 
     /// `remember` and, with `old`, `supersede`: offer a record.
@@ -393,7 +443,7 @@ impl Ctx<'_> {
             .flatten()
             .filter_map(Value::as_str)
         {
-            let thing = self.thing(root.as_deref(), text)?;
+            let thing = self.thing(memory.db(), root.as_deref(), text)?;
             if !about.contains(&thing) {
                 about.push(thing);
             }
@@ -420,7 +470,13 @@ impl Ctx<'_> {
                     kind.key()
                 ));
             }
-            let section = text_of(args, "section");
+            let task = run.source_kind == "task";
+            // A task has no sections. What was learned from it is about it.
+            let section = if task { "" } else { text_of(args, "section") };
+            let from = Thing::new("task", &run.source_key);
+            if task && !new.about.contains(&from) {
+                new.about.push(from);
+            }
             let session = run.source_key.split('#').next().unwrap_or("");
             new.origin = "extracted".into();
             new.chunk = memory
@@ -483,6 +539,11 @@ impl Ctx<'_> {
             "recall" => self.recall(args),
             "remember" => self.offer(args, false),
             "supersede" => self.offer(args, true),
+            "task_list" => self.task_list(args),
+            "task_read" => self.task_read(args),
+            "task_create" => self.task_create(args),
+            "task_update" => self.task_update(args),
+            "task_comment" => self.task_comment(args),
             _ => self.find_files(args),
         })
     }

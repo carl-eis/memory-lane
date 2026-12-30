@@ -127,6 +127,9 @@ enum Command {
         id: i64,
         project: String,
     },
+    /// The task board
+    #[command(subcommand)]
+    Task(Box<TaskCommand>),
     /// Projects
     #[command(subcommand)]
     Project(ProjectCommand),
@@ -163,6 +166,195 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum TaskCommand {
+    /// List the open tasks of this project and the global ones
+    List {
+        /// Words the task must hold
+        words: Vec<String>,
+        #[arg(long, value_parser = ["open", "done", "archived", "all"], default_value = "open")]
+        state: String,
+        #[arg(long)]
+        lane: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, value_parser = ["urgent", "high", "medium", "low"])]
+        priority: Option<String>,
+        /// Due on this day (2026-12-31) or before
+        #[arg(long)]
+        due_by: Option<String>,
+        /// Only what is about this thing, such as file:src/main.rs
+        #[arg(long)]
+        about: Option<String>,
+        /// Of every project
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one task with its comments and memories
+    Show { task: i64 },
+    /// Put a task on the board
+    Add {
+        title: String,
+        #[command(flatten)]
+        with: TaskParts,
+        /// A step of its checklist; give it again for more
+        #[arg(long)]
+        step: Vec<String>,
+        /// The id of a memory that belongs to it
+        #[arg(long)]
+        memory: Vec<i64>,
+        /// On the global board
+        #[arg(long)]
+        global: bool,
+    },
+    /// Change a task
+    Edit {
+        task: i64,
+        #[arg(long)]
+        title: Option<String>,
+        #[command(flatten)]
+        with: TaskParts,
+        /// Not about this thing after all
+        #[arg(long)]
+        not_about: Vec<String>,
+        /// The git branch the work is on; empty for none
+        #[arg(long)]
+        branch: Option<String>,
+        /// Add a step to its checklist
+        #[arg(long)]
+        step: Vec<String>,
+        /// Tick the step with this id
+        #[arg(long)]
+        tick: Vec<i64>,
+        #[arg(long)]
+        untick: Vec<i64>,
+        #[arg(long)]
+        remove_step: Vec<i64>,
+        /// The id of a memory that belongs to it
+        #[arg(long)]
+        memory: Vec<i64>,
+        /// The id of a memory that does not
+        #[arg(long)]
+        not_memory: Vec<i64>,
+    },
+    /// Move a task to a lane
+    Move { task: i64, lane: String },
+    /// Comment on a task, in Markdown
+    Comment { task: i64, text: String },
+    /// Put a task away
+    Archive { task: i64 },
+    /// Take a task out of the archive
+    Unarchive { task: i64 },
+}
+
+#[derive(clap::Args)]
+struct TaskParts {
+    /// In Markdown
+    #[arg(long, short)]
+    description: Option<String>,
+    /// The lane's name
+    #[arg(long)]
+    lane: Option<String>,
+    /// A label; give it again for more. In an edit they replace the ones there are
+    #[arg(long)]
+    label: Vec<String>,
+    #[arg(long, value_parser = ["urgent", "high", "medium", "low", "none"])]
+    priority: Option<String>,
+    /// A day, as 2026-12-31; empty for none
+    #[arg(long)]
+    due: Option<String>,
+    /// A thing it is about, such as file:src/main.rs; give it again for more
+    #[arg(long)]
+    about: Vec<String>,
+}
+
+impl TaskCommand {
+    /// The tool that does it, and what it is given.
+    fn call(self) -> (&'static str, Value) {
+        let parts = |with: TaskParts| {
+            let mut args = json!({});
+            for (name, value) in [
+                ("description", with.description),
+                ("lane", with.lane),
+                ("priority", with.priority),
+                ("due", with.due),
+            ] {
+                if let Some(value) = value {
+                    args[name] = json!(value);
+                }
+            }
+            if !with.label.is_empty() {
+                args["labels"] = json!(with.label);
+            }
+            (args, with.about)
+        };
+        match self {
+            Self::List {
+                words,
+                state,
+                lane,
+                label,
+                priority,
+                due_by,
+                about,
+                all,
+            } => (
+                "task_list",
+                json!({"query": words.join(" "), "state": state, "lane": lane, "label": label,
+                    "priority": priority, "due_by": due_by, "about": about,
+                    "all_projects": all}),
+            ),
+            Self::Show { task } => ("task_read", json!({"task": task})),
+            Self::Add {
+                title,
+                with,
+                step,
+                memory,
+                global,
+            } => {
+                let (mut args, about) = parts(with);
+                args["title"] = json!(title);
+                args["about"] = json!(about);
+                args["steps"] = json!(step);
+                args["memories"] = json!(memory);
+                args["scope"] = json!(if global { "global" } else { "project" });
+                ("task_create", args)
+            }
+            Self::Edit {
+                task,
+                title,
+                with,
+                not_about,
+                branch,
+                step,
+                tick,
+                untick,
+                remove_step,
+                memory,
+                not_memory,
+            } => {
+                let (mut args, about) = parts(with);
+                args["task"] = json!(task);
+                args["title"] = json!(title);
+                args["branch"] = json!(branch);
+                args["add_about"] = json!(about);
+                args["remove_about"] = json!(not_about);
+                args["add_steps"] = json!(step);
+                args["tick"] = json!(tick);
+                args["untick"] = json!(untick);
+                args["remove_steps"] = json!(remove_step);
+                args["add_memories"] = json!(memory);
+                args["remove_memories"] = json!(not_memory);
+                ("task_update", args)
+            }
+            Self::Move { task, lane } => ("task_update", json!({"task": task, "lane": lane})),
+            Self::Comment { task, text } => ("task_comment", json!({"task": task, "body": text})),
+            Self::Archive { task } => ("task_update", json!({"task": task, "archived": true})),
+            Self::Unarchive { task } => ("task_update", json!({"task": task, "archived": false})),
+        }
+    }
+}
+
+#[derive(Subcommand)]
 enum ProjectCommand {
     /// Every project
     List,
@@ -170,7 +362,7 @@ enum ProjectCommand {
     Add { folder: Option<PathBuf> },
     /// Rename a project, given by name, number or folder
     Rename { project: String, name: String },
-    /// Remove a project and all its memories. The folder is not touched
+    /// Remove a project with all its memories and tasks. The folder is not touched
     Remove {
         project: String,
         /// Do it
@@ -349,6 +541,10 @@ fn run(cli: Cli) -> Result<Value, String> {
             let to = named(&open()?, &project)?.id;
             change(id, &|m| m.move_to(id, to))
         }
+        Command::Task(command) => {
+            let (name, args) = command.call();
+            tool(name, args)
+        }
         Command::Project(command) => projects(&open()?, &folder, command),
         Command::Index => {
             let mut memory = here()?;
@@ -493,9 +689,10 @@ fn projects(db: &Db, folder: &Path, command: ProjectCommand) -> Result<Value, St
             let project = named(db, &project)?;
             if !yes {
                 return Err(format!(
-                    "this removes `{}` and its {} memories for good; add --yes",
+                    "this removes `{}`, its {} memories and its {} tasks for good; add --yes",
                     project.name,
-                    counts.get(&project.id).copied().unwrap_or(0)
+                    counts.get(&project.id).copied().unwrap_or(0),
+                    db.tasks(Some(project.id)).map_err(said)?.len()
                 ));
             }
             db.remove_project(project.id).map_err(said)?;

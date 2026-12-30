@@ -68,6 +68,10 @@ impl App {
                 &mut self.edited.extract,
                 "Have an agent read what is new and write down what matters",
             );
+            ui.checkbox(
+                &mut self.edited.tasks,
+                "Also read tasks once they are done, with their comments",
+            );
             dim(
                 ui,
                 "It reads documents that are new or changed, and turns of agents that wrote \

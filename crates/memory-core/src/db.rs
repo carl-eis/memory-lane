@@ -15,7 +15,7 @@ pub const DB_FILE: &str = "memory.db";
 
 /// The schema, one step per version. A step is never changed once released: a new one is
 /// added, and `PRAGMA user_version` says how many a database has had.
-const MIGRATIONS: &[&str] = &[crate::memory::SCHEMA];
+const MIGRATIONS: &[&str] = &[crate::memory::SCHEMA, crate::tasks::SCHEMA];
 
 /// SQLite's error as this crate reports its own.
 pub fn error(e: rusqlite::Error) -> io::Error {

@@ -187,7 +187,13 @@ impl Memory {
                 pinned: record.pinned,
                 edited: record.edited,
                 session: record.session,
-                about: record.about.iter().map(Thing::text).collect(),
+                // A task's number means nothing in another database.
+                about: record
+                    .about
+                    .iter()
+                    .filter(|t| t.kind != "task")
+                    .map(Thing::text)
+                    .collect(),
             });
         }
         let read = {

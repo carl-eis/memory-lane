@@ -38,6 +38,14 @@ impl Default for Draft {
 }
 
 impl Draft {
+    /// A new memory about something.
+    pub fn about(thing: Thing) -> Self {
+        Self {
+            about: thing.text(),
+            ..Self::default()
+        }
+    }
+
     fn of(record: &Record) -> Self {
         Self {
             id: Some(record.id),
@@ -145,6 +153,10 @@ impl App {
             title(ui, "About");
             ui.horizontal_wrapped(|ui| {
                 for thing in &record.about {
+                    if thing.kind == "task" {
+                        self.task_chip(ui, thing, todo);
+                        continue;
+                    }
                     let (fg, bg) = if thing.kind == "concept" {
                         (theme::TEXT_DIM, theme::RAISED)
                     } else {
@@ -175,6 +187,28 @@ impl App {
             self.passage(ui, &passage);
         }
         self.replaced(ui, &record, todo);
+    }
+
+    /// A task the memory is about, by its title. A click opens it.
+    fn task_chip(&self, ui: &mut Ui, thing: &Thing, todo: &mut Vec<Action>) {
+        let id = thing.id.parse().unwrap_or(0);
+        let task = match self.board.get(id) {
+            Some(task) => Some(task.title.clone()),
+            None => (self.memory().db().task(id).ok().flatten()).map(|t| t.title),
+        };
+        let title = task.unwrap_or_else(|| "a deleted task".into());
+        let short: String = title.chars().take(60).collect();
+        if chip(
+            ui,
+            &format!("Task {id} · {short}"),
+            theme::AMBER,
+            theme::AMBER_BG,
+        )
+        .on_hover_text("Open the task")
+        .clicked()
+        {
+            todo.push(Action::OpenTask(id));
+        }
     }
 
     fn actions(&mut self, ui: &mut Ui, record: &Record, todo: &mut Vec<Action>) {

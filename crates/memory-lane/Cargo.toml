@@ -14,11 +14,16 @@ rfd = "0.18"
 # x11 and wayland are the Linux window backends, which `default-features = false` would
 # otherwise leave out. clipboard is the system's, for copy and paste.
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "links", "wgpu", "x11", "wayland"] }
+# A task's description and comments are Markdown.
+egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark"] }
+# The images of tasks.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+# The calendar a due day is picked from.
+jiff = "1"
 
 [dev-dependencies]
 # Drives the window in tests, without one: finds widgets by their label and clicks them.
 egui_kittest = { version = "0.38", features = ["wgpu"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json.workspace = true
 
 [build-dependencies]

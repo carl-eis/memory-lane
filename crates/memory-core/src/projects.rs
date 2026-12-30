@@ -186,10 +186,14 @@ impl Db {
         if id == GLOBAL {
             return Err(io::Error::other("the global memories cannot be removed"));
         }
+        let tasks = self.tasks(Some(id))?;
         self.conn()
             .execute("DELETE FROM projects WHERE id = ?1", [id])
-            .map(|_| ())
-            .map_err(error)
+            .map_err(error)?;
+        for task in tasks {
+            self.drop_images(task.id);
+        }
+        Ok(())
     }
 
     /// How many current memories each project has.

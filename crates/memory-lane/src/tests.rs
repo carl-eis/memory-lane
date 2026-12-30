@@ -6,6 +6,7 @@ use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use memory_core::memory::State;
+use memory_core::tasks::today;
 use memory_core::testing::{clear, db, scratch, write};
 use memory_core::tools::Ctx;
 use memory_core::{Db, GLOBAL, Memory};
@@ -235,6 +236,227 @@ fn the_other_pages_show_the_project() {
         .unwrap()
         .id;
     assert!(!Memory::open(&file, id).unwrap().settings().documents);
+    drop(ui);
+    clear(root.parent().unwrap());
+}
+
+/// Tasks as an agent and a user would leave them. Returns the id of the fullest one.
+fn with_tasks(root: &Path, file: &Path) -> i64 {
+    let tell = |tool: &str, args: serde_json::Value| {
+        Ctx {
+            file,
+            folder: root,
+            embedder: None,
+            agent: "claude-code",
+            session: Some("s1"),
+            run: None,
+        }
+        .call(tool, &args)
+        .unwrap()
+        .unwrap()
+    };
+    let soon = today().tomorrow().unwrap().to_string();
+    let id = tell(
+        "task_create",
+        json!({"title": "Page every list endpoint", "lane": "In progress",
+            "labels": ["feature", "api"], "priority": "high", "due": soon,
+            "description": "Lists return **everything** today.\n\n- cursor, not offset\n- 100 rows at most",
+            "steps": ["Orders", "Customers", "Say so in the docs"],
+            "about": ["file:src/paging.rs", "concept:api"], "memories": [2]}),
+    )["id"]
+        .as_i64()
+        .unwrap();
+    tell(
+        "task_comment",
+        json!({"task": id, "body": "Orders are done. Customers need an index on `created`."}),
+    );
+    let first = tell("task_read", json!({"task": id}))["steps"][0]["id"].clone();
+    tell(
+        "task_update",
+        json!({"task": id, "tick": [first], "branch": "paging"}),
+    );
+    for args in [
+        json!({"title": "The map flickers when it is zoomed out", "labels": ["bug"],
+            "priority": "urgent", "due": "2026-01-05", "lane": "To do"}),
+        json!({"title": "Decide where backups go", "labels": ["idea"]}),
+        json!({"title": "Write the release notes", "lane": "Done"}),
+        json!({"title": "Renew the domain", "scope": "global", "priority": "medium"}),
+    ] {
+        tell("task_create", args);
+    }
+    id
+}
+
+fn picture(file: &Path) {
+    image::RgbaImage::from_fn(320, 200, |x, y| {
+        image::Rgba([(x / 2) as u8, 90, y as u8 + 40, 255])
+    })
+    .save(file)
+    .unwrap();
+}
+
+/// A button by its name: the words on it may be a label of their own too.
+fn press(ui: &mut Harness<'_, App>, name: &str) {
+    ui.get_by_role_and_label(egui::accesskit::Role::Button, name)
+        .click();
+    settle(ui);
+}
+
+#[test]
+fn the_board_shows_moves_and_changes_tasks() {
+    let (root, file) = filled("ui-board");
+    let id = with_tasks(&root, &file);
+    let db = Db::open(&file).unwrap();
+    let task = || db.task(id).unwrap().unwrap();
+    let mut ui = harness(&file);
+    click(&mut ui, "Tasks");
+    shot(&mut ui, "board-all");
+    assert!(
+        ui.query_by_label("Write the release notes").is_none(),
+        "what is done is not on the board of all"
+    );
+    press(&mut ui, "harbour 3");
+    ui.get_by_role_and_label(egui::accesskit::Role::Button, "Write the release notes");
+    press(&mut ui, "Decide where backups go");
+    assert!(ui.state().board.open.is_some());
+    press(&mut ui, "✕");
+    assert!(ui.state().board.open.is_none());
+    shot(&mut ui, "board");
+
+    // Dragged to another lane, and back with Undo.
+    let from = ui
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Page every list endpoint")
+        .rect()
+        .center();
+    let to = ui.get_by_label("Review").rect().center() + egui::vec2(0.0, 60.0);
+    ui.drag_at(from);
+    settle(&mut ui);
+    ui.hover_at(from + egui::vec2(30.0, 10.0));
+    settle(&mut ui);
+    ui.hover_at(to);
+    settle(&mut ui);
+    shot(&mut ui, "board-drag");
+    ui.drop_at(to);
+    settle(&mut ui);
+    let board = db.board(task().project).unwrap();
+    assert_eq!(board.lane_of(&task()).unwrap().name, "Review");
+    press(&mut ui, "Undo");
+    assert_eq!(board.lane_of(&task()).unwrap().name, "In progress");
+
+    // A new task from a lane's foot.
+    press(&mut ui, "+ New task");
+    let field = |ui: &Harness<'_, App>| ui.state().board.tasks.len();
+    let before = field(&ui);
+    ui.event(egui::Event::Text("Try the new board".into()));
+    settle(&mut ui);
+    ui.key_press(egui::Key::Enter);
+    settle(&mut ui);
+    assert_eq!(field(&ui), before + 1);
+    ui.get_by_role_and_label(egui::accesskit::Role::Button, "Try the new board");
+
+    // A filter hides the others.
+    press(&mut ui, "bug");
+    assert!(ui.query_by_label("Try the new board").is_none());
+    press(&mut ui, "bug");
+    drop((ui, db));
+    clear(root.parent().unwrap());
+}
+
+#[test]
+fn a_tasks_window_shows_and_changes_all_of_it() {
+    let (root, file) = filled("ui-task");
+    let id = with_tasks(&root, &file);
+    let db = Db::open(&file).unwrap();
+    let task = || db.task(id).unwrap().unwrap();
+    let mut ui = harness(&file);
+    press(&mut ui, "harbour 2");
+    click(&mut ui, "Tasks");
+    press(&mut ui, "Page every list endpoint");
+    assert_eq!(ui.state().board.open, Some(id));
+
+    let png = root.join("shot.png");
+    picture(&png);
+    let ctx = ui.ctx.clone();
+    ui.state()
+        .board
+        .take_files(&ctx, id, false, vec![png, root.join("src/paging.rs")]);
+    for _ in 0..100 {
+        settle(&mut ui);
+        if !task().images.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(task().images.len(), 1, "a file that is no image is refused");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    settle(&mut ui);
+    shot(&mut ui, "task");
+
+    ui.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Customers")
+        .click();
+    settle(&mut ui);
+    assert_eq!(task().steps_done(), 2);
+
+    press(&mut ui, "Edit");
+    press(&mut ui, "Save");
+    let events = task().events.len();
+    press(&mut ui, "High ▾");
+    press(&mut ui, "Low");
+    press(&mut ui, "Tomorrow ▾");
+    shot(&mut ui, "task-day");
+    press(&mut ui, "Today");
+    assert_eq!(task().due, Some(today()));
+    assert_eq!(task().events.len(), events + 2, "each change is told once");
+
+    // The memory it came with, and there the way back.
+    ui.get_by_label("List endpoints return at most 100 rows.")
+        .click();
+    settle(&mut ui);
+    assert_eq!(ui.state().page, Page::Memories);
+    shot(&mut ui, "memory-of-task");
+    ui.get_by_label(&format!("Task {id} · Page every list endpoint"))
+        .click();
+    settle(&mut ui);
+    assert_eq!(ui.state().board.open, Some(id));
+    assert_eq!(ui.state().page, Page::Tasks);
+
+    // A picture, large.
+    press(&mut ui, "shot.png");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    settle(&mut ui);
+    shot(&mut ui, "task-picture");
+    ui.key_press(egui::Key::Escape);
+    settle(&mut ui);
+
+    assert_eq!(
+        ui.state().board.open,
+        Some(id),
+        "only the picture is closed"
+    );
+
+    // Deleting asks once more, and takes its images along.
+    let folder = db.task_images(id);
+    assert!(folder.is_dir());
+    press(&mut ui, "Delete");
+    press(&mut ui, "Delete for good");
+    assert!(db.task(id).unwrap().is_none() && !folder.exists());
+    assert_eq!(ui.state().board.open, None);
+    drop((ui, db));
+    clear(root.parent().unwrap());
+}
+
+#[test]
+fn the_search_of_memories_finds_tasks() {
+    let (root, file) = filled("ui-find-task");
+    let id = with_tasks(&root, &file);
+    let mut ui = harness(&file);
+    ui.state_mut().search = "index customers".into();
+    ui.state_mut().find().unwrap();
+    settle(&mut ui);
+    ui.get_by_label("On the board");
+    shot(&mut ui, "search-tasks");
+    click(&mut ui, "Page every list endpoint");
+    assert_eq!(ui.state().board.open, Some(id));
     drop(ui);
     clear(root.parent().unwrap());
 }

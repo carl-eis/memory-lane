@@ -364,7 +364,7 @@ impl Worker {
         if !settings.extract || self.rest_until.is_some_and(|until| Instant::now() < until) {
             return Ok(false);
         }
-        let pending: Vec<Pending> = memory
+        let mut pending: Vec<Pending> = memory
             .pending(&["turn", "doc"], None)?
             .into_iter()
             .filter(|p| p.source_kind != "doc" || !being_written(&root.join(&p.source_key)))
@@ -375,6 +375,14 @@ impl Worker {
                     .is_none_or(|tries| *tries < TRIES)
             })
             .collect();
+        let task = if pending.is_empty() && settings.tasks {
+            self.done_task(memory, project)?
+        } else {
+            None
+        };
+        if let Some((task, _)) = &task {
+            pending.push(task.clone());
+        }
         let Some(batch) = first_batch(&pending) else {
             return Ok(false);
         };
@@ -404,6 +412,11 @@ impl Worker {
         let mut error = run.error.clone();
         if error.is_none() {
             self.failed.remove(&source);
+            if let Some((task, hash)) = &task {
+                memory
+                    .db()
+                    .mark_learned(task.source_key.parse().unwrap_or(0), hash)?;
+            }
         } else {
             let tries = self.failed.entry(source).or_default();
             *tries += 1;
@@ -422,6 +435,37 @@ impl Worker {
         self.fail(error);
         (self.wake)();
         Ok(ok)
+    }
+
+    /// The next task that is done and was not read, as one source, with the hash that says
+    /// it was. A task that changed a moment ago is left for later.
+    fn done_task(
+        &self,
+        memory: &Memory,
+        project: &Project,
+    ) -> io::Result<Option<(Pending, String)>> {
+        let quiet = i64::try_from(QUIET.as_secs()).unwrap_or(0);
+        Ok(memory
+            .db()
+            .tasks_to_learn(project.id, now() - quiet)?
+            .into_iter()
+            .map(|task| {
+                let pending = Pending {
+                    chunk: 0,
+                    source_kind: "task".into(),
+                    source_key: task.id.to_string(),
+                    dated: task.dated,
+                    heading: task.title,
+                    line: 0,
+                    text: task.text.chars().take(BATCH_CHARS).collect(),
+                };
+                (pending, task.hash)
+            })
+            .find(|(p, _)| {
+                self.failed
+                    .get(&(project.id, "task".into(), p.source_key.clone()))
+                    .is_none_or(|tries| *tries < TRIES)
+            }))
     }
 
     /// Move a job one step: one run of the extractor at most.
@@ -505,10 +549,10 @@ impl Worker {
         order: &Order<'_>,
     ) -> io::Result<Run> {
         let first = &batch[0];
-        let shown = if first.source_kind == "turn" {
-            "a turn of an agent".to_string()
-        } else {
-            first.source_key.clone()
+        let shown = match first.source_kind.as_str() {
+            "turn" => "a turn of an agent".to_string(),
+            "task" => format!("the task “{}”", first.heading),
+            _ => first.source_key.clone(),
         };
         let id = memory.add_run(
             order.job,
@@ -565,7 +609,7 @@ impl Worker {
         let run = memory
             .run(id)?
             .ok_or_else(|| io::Error::other("the project was removed while it was read"))?;
-        if run.error.is_none() {
+        if run.error.is_none() && first.source_kind != "task" {
             let chunks: Vec<i64> = batch.iter().map(|p| p.chunk).collect();
             memory.mark_extracted(&chunks)?;
             // A turn is read once. Its origin stays; its words are not kept.
@@ -881,6 +925,45 @@ mod tests {
         );
         assert_eq!(memory.pending(&["doc"], None).unwrap().len(), 1);
         drop((first, second, memory));
+        clear(&root);
+    }
+
+    #[test]
+    fn a_task_that_is_done_is_read_once_when_learning_is_on() {
+        use memory_core::tasks::{Task as Work, YOU};
+        let root = project("learn-tasks", &[]);
+        let memory = open(&root).unwrap();
+        let project = memory.project_id();
+        let board = memory.db().board(project).unwrap();
+        let mut ids = Vec::new();
+        for (title, lane) in [("Page the lists", 4), ("Not yet", 0)] {
+            let mut task = Work::new(project, title, YOU, &board.lanes[lane]);
+            task.body = "At most 100 rows.".into();
+            // Not a moment ago.
+            task.updated_at -= 600_000;
+            memory.db().add_task(&mut task).unwrap();
+            ids.push(task.id);
+        }
+        let service = start(&root, Fake::default());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(memory.runs(9).unwrap().is_empty(), "learning is off");
+        memory
+            .set_settings(&Settings {
+                extract: true,
+                ..Settings::default()
+            })
+            .unwrap();
+        service.poke();
+        let read = |m: &Memory| m.runs(9).unwrap().iter().filter(|r| !r.open).count();
+        let memory = wait_for(&root, |m| read(m) == 1);
+        service.poke();
+        std::thread::sleep(Duration::from_millis(500));
+        let runs = memory.runs(9).unwrap();
+        assert_eq!(runs.len(), 1, "it is read once, and the open one not");
+        assert_eq!(runs[0].source_kind, "task");
+        assert_eq!(runs[0].source_key, ids[0].to_string());
+        assert!(runs[0].source.contains("Page the lists"));
+        drop((service, memory));
         clear(&root);
     }
 }

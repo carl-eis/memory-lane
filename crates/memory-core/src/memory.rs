@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::{Db, error};
 use crate::docs::Section;
 use crate::projects::{GLOBAL, Project};
+use crate::tasks::Task;
 
 pub mod transfer;
 
@@ -151,7 +152,8 @@ pub fn day(at: i64) -> String {
 /// Something a record or a link can be about.
 ///
 /// `file` and `doc` are named by their path from the project's root, `commit` by its hash,
-/// `url` by itself, and `concept` by a free name (a subsystem, a tool, a convention).
+/// `url` by itself, `concept` by a free name (a subsystem, a tool, a convention), and `task`
+/// by its number.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Thing {
     pub kind: String,
@@ -170,7 +172,7 @@ impl Thing {
     pub fn parse(text: &str) -> Option<Self> {
         let (kind, id) = text.trim().split_once(':')?;
         let (kind, id) = (kind.trim(), id.trim());
-        (matches!(kind, "file" | "doc" | "commit" | "url" | "concept") && !id.is_empty())
+        (matches!(kind, "file" | "doc" | "commit" | "url" | "concept" | "task") && !id.is_empty())
             .then(|| Self::new(kind, id))
     }
 
@@ -413,6 +415,7 @@ pub enum Found {
         line: usize,
         text: String,
     },
+    Task(Box<Task>),
 }
 
 /// One answer to [`Memory::recall`].
@@ -433,8 +436,10 @@ pub struct Query<'a> {
     pub about: Option<&'a Thing>,
     /// Include closed records.
     pub history: bool,
-    /// Leave passages out.
+    /// Leave passages and tasks out.
     pub records_only: bool,
+    /// Leave tasks out.
+    pub no_tasks: bool,
     /// Look in every project, not only this one and the global one.
     pub everywhere: bool,
     pub limit: usize,
@@ -690,6 +695,8 @@ pub struct Settings {
     pub origins: bool,
     /// Describe what an agent made or changed, when extraction is on.
     pub describe: bool,
+    /// Read the tasks that are done, when extraction is on.
+    pub tasks: bool,
 }
 
 impl Default for Settings {
@@ -703,6 +710,7 @@ impl Default for Settings {
             budget: 1.0,
             origins: true,
             describe: true,
+            tasks: true,
         }
     }
 }
@@ -1468,7 +1476,7 @@ impl Memory {
         self.records_where(
             "WHERE id IN (SELECT CAST(a_id AS INTEGER) FROM mem_links
                           WHERE a_kind = 'record' AND b_kind = ?1 AND b_id = ?2)
-               AND state <> 'dismissed' AND project IN (?3, ?4)
+               AND state <> 'dismissed' AND (?1 = 'task' OR project IN (?3, ?4))
              ORDER BY state = 'closed', pinned DESC, dated DESC, id DESC",
             &[&thing.kind, &thing.id, &self.project, &GLOBAL],
         )
@@ -1878,6 +1886,18 @@ impl Memory {
         self.db.atomic(|| self.set_about(id, about))
     }
 
+    /// Say that a record is about `thing`, or that it is not.
+    pub fn relate(&self, id: i64, thing: &Thing, on: bool) -> io::Result<()> {
+        self.db.atomic(|| {
+            let mut about = self.about(id)?;
+            about.retain(|t| t != thing);
+            if on {
+                about.push(thing.clone());
+            }
+            self.set_about(id, &about)
+        })
+    }
+
     /// Forget everything that was learned: records, runs, jobs, and what the extractor has
     /// read. Chunks, derived links, vectors of chunks and origins stay.
     pub fn forget_learned(&self) -> io::Result<()> {
@@ -1887,6 +1907,7 @@ impl Memory {
                 "DELETE FROM mem_runs WHERE project = ?1",
                 "DELETE FROM mem_jobs WHERE project = ?1",
                 "DELETE FROM mem_read WHERE project = ?1",
+                "UPDATE tasks SET learned = NULL WHERE project = ?1",
                 "UPDATE mem_chunks SET extracted = 0
                  WHERE source IN (SELECT id FROM mem_sources WHERE project = ?1)",
             ] {
@@ -1898,7 +1919,8 @@ impl Memory {
 
     // ----- vectors and recall -----
 
-    /// Embed up to `limit` chunks and records, of every project, that have no vector of the embedder's model.
+    /// Embed up to `limit` records, chunks and tasks, of every project, that have no vector
+    /// of the embedder's model.
     /// Returns how many were embedded and how many still wait.
     pub fn embed_missing(
         &self,
@@ -1917,6 +1939,11 @@ impl Memory {
                 "chunk",
                 "SELECT id, heading || '\n' || text FROM mem_chunks
                  WHERE id NOT IN (SELECT id FROM mem_vectors WHERE kind = 'chunk' AND model = ?1)",
+            ),
+            (
+                "task",
+                "SELECT id, title || '\n' || words FROM tasks
+                 WHERE id NOT IN (SELECT id FROM mem_vectors WHERE kind = 'task' AND model = ?1)",
             ),
         ] {
             let mut statement = self.db.conn().prepare(sql).map_err(error)?;
@@ -1972,7 +1999,7 @@ impl Memory {
         rows.collect::<Result<_, _>>().map_err(error)
     }
 
-    /// Find records and passages. Two lists are made, one by the words and one by meaning
+    /// Find records, passages and tasks. Two lists are made, one by the words and one by meaning
     /// (when there is an embedder), and merged by position in each. What is linked to
     /// `about`, or one link away from it, and what is pinned, is raised.
     pub fn recall(
@@ -2005,7 +2032,13 @@ impl Memory {
                  ORDER BY f.rank LIMIT {EACH}",
                 self.scope(query.everywhere, "s.project")
             );
-            for (kind, sql) in [("record", records), ("chunk", chunks)] {
+            let tasks = format!(
+                "SELECT t.id FROM tasks_fts f JOIN tasks t ON t.id = f.rowid
+                 WHERE tasks_fts MATCH ?1 AND {}
+                 ORDER BY f.rank LIMIT {EACH}",
+                self.scope(query.everywhere, "t.project")
+            );
+            for (kind, sql) in [("record", records), ("chunk", chunks), ("task", tasks)] {
                 for (rank, id) in self.keyword_ids(&sql, &fts)?.into_iter().enumerate() {
                     let entry = merged.entry((kind, id)).or_insert((0.0, false, None));
                     entry.0 += 1.0 / (60.0 + rank as f32);
@@ -2030,9 +2063,14 @@ impl Memory {
                      UNION ALL
                      SELECT v.kind, v.id, v.vector FROM mem_vectors v
                      JOIN mem_chunks c ON c.id = v.id JOIN mem_sources s ON s.id = c.source
-                     WHERE v.kind = 'chunk' AND v.model = ?1 AND {}",
+                     WHERE v.kind = 'chunk' AND v.model = ?1 AND {}
+                     UNION ALL
+                     SELECT v.kind, v.id, v.vector FROM mem_vectors v
+                     JOIN tasks t ON t.id = v.id
+                     WHERE v.kind = 'task' AND v.model = ?1 AND {}",
                     self.scope(query.everywhere, "r.project"),
-                    self.scope(query.everywhere, "s.project")
+                    self.scope(query.everywhere, "s.project"),
+                    self.scope(query.everywhere, "t.project")
                 ))
                 .map_err(error)?;
             let rows = statement
@@ -2049,7 +2087,11 @@ impl Memory {
                 if cosine >= embedder.floor() {
                     near.push((
                         cosine,
-                        if kind == "record" { "record" } else { "chunk" },
+                        match kind.as_str() {
+                            "record" => "record",
+                            "task" => "task",
+                            _ => "chunk",
+                        },
                         id,
                     ));
                 }
@@ -2094,6 +2136,21 @@ impl Memory {
                 // A statement is worth more than the passage it was drawn from.
                 score *= 1.1;
                 Found::Record(Box::new(record))
+            } else if kind == "task" {
+                if query.records_only || query.no_tasks {
+                    continue;
+                }
+                let Some(task) = self.db.task(id)?.filter(|t| query.history || !t.archived) else {
+                    continue;
+                };
+                if query.about.is_some_and(|thing| task.about.contains(thing)) {
+                    score *= 1.6;
+                }
+                // What is done is mostly history; what it taught is in the memories.
+                if task.done() {
+                    score *= 0.8;
+                }
+                Found::Task(Box::new(task))
             } else {
                 if query.records_only {
                     continue;
@@ -2523,6 +2580,7 @@ fn dated(found: &Found) -> i64 {
     match found {
         Found::Record(record) => record.dated,
         Found::Passage { .. } => 0,
+        Found::Task(task) => task.updated_at / 1000,
     }
 }
 
