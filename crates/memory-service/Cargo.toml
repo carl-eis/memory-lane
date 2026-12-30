@@ -1,0 +1,18 @@
+[package]
+name = "memory-service"
+description = "What works beside the core: the embedding model, the extractor and the background service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+memory-core.workspace = true
+serde_json.workspace = true
+# Search by meaning: a small model on ONNX Runtime, which is downloaded when this is built
+# and linked in. The model itself is downloaded when the user turns it on. fancy-regex keeps
+# the tokenizer free of C code; rustls, so that no OpenSSL is needed on Linux.
+fastembed = { version = "8", default-features = false, features = ["onnx", "fancy-regex", "ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"] }
+
+[lints]
+workspace = true

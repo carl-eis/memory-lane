@@ -2,8 +2,15 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod activity;
 mod app;
+mod detail;
+mod list;
+mod settings;
+#[cfg(test)]
+mod tests;
 mod theme;
+mod widgets;
 
 use eframe::egui;
 
@@ -37,13 +44,21 @@ fn log_panics() {
     }));
 }
 
+/// The window and taskbar icon (`assets/icon`, drawn by `tools/icon/make_icon.py`). The
+/// executable's own icon is embedded by `build.rs`.
+fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/memory-lane.png"))
+        .expect("the bundled icon is a valid PNG")
+}
+
 fn main() -> eframe::Result {
     log_panics();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Memory Lane")
+            .with_icon(app_icon())
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([800.0, 500.0]),
+            .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -51,7 +66,13 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(app::MemoryLaneApp))
+            let file = memory_core::db::default_file()?;
+            let app = app::App::new(
+                &cc.egui_ctx,
+                &file,
+                memory_service::extract::Programs::find(),
+            )?;
+            Ok(Box::new(app))
         }),
     )
 }

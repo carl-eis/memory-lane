@@ -12,12 +12,17 @@ description = "Build the workspace (add --release for a release build)"
 run = "cargo build --workspace"
 
 [tasks.release]
-description = "Build the release binary: target/release/memory-lane"
+description = "Build the release binaries: target/release/memory-lane and mlane"
 run = "cargo build --workspace --release"
 
 [tasks.run]
 description = "Open Memory Lane"
-run = "cargo run -p memory-lane --"
+# The app starts `mlane`, which must be beside it, for the extractor.
+run = ["cargo build -p memory-cli", "cargo run -p memory-lane --"]
+
+[tasks.mlane]
+description = "Run the command line, e.g. `mise run mlane recall paging`"
+run = "cargo run -q -p memory-cli --"
 
 [tasks.test]
 description = "Run the workspace tests (extra args go to cargo test)"
@@ -42,6 +47,10 @@ run = [{ task = "fmt:check" }, { task = "clippy" }]
 [tasks.deny]
 description = "Run cargo deny check (licences, advisories, bans, sources)"
 run = "cargo deny check"
+
+[tasks.icon]
+description = "Redraw the app icon (needs Pillow)"
+run = "python tools/icon/make_icon.py"
 
 [tasks.ci]
 description = "Run every check in order: fmt check, clippy, test and cargo deny"

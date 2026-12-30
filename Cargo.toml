@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/memory-core", "crates/memory-lane"]
+members = [
+    "crates/memory-cli",
+    "crates/memory-core",
+    "crates/memory-lane",
+    "crates/memory-service",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +15,9 @@ publish = false
 
 [workspace.dependencies]
 memory-core = { path = "crates/memory-core" }
+memory-service = { path = "crates/memory-service" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

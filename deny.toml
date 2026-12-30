@@ -28,9 +28,14 @@ allow = [
     "BSL-1.0",
 ]
 confidence-threshold = 0.9
-# Font licences for egui's bundled default fonts (not code).
 exceptions = [
+    # Font licences for egui's bundled default fonts (not code).
     { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+    # The embedding model's dependencies. MPL-2.0 covers only its own files, used unchanged.
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    { crate = "colored", allow = ["MPL-2.0"] },
+    # Mozilla's list of root certificates: data.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
 ]
 
 [licenses.private]

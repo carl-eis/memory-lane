@@ -8,9 +8,22 @@ publish.workspace = true
 
 [dependencies]
 memory-core.workspace = true
+memory-service.workspace = true
+# The system's own dialogs, for folders and memory files.
+rfd = "0.18"
 # x11 and wayland are the Linux window backends, which `default-features = false` would
 # otherwise leave out. clipboard is the system's, for copy and paste.
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "links", "wgpu", "x11", "wayland"] }
+
+[dev-dependencies]
+# Drives the window in tests, without one: finds widgets by their label and clicks them.
+egui_kittest = { version = "0.38", features = ["wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json.workspace = true
+
+[build-dependencies]
+# The app icon in the Windows executable (build.rs).
+winresource = "0.1"
 
 [lints]
 workspace = true

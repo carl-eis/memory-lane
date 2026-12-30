@@ -1,7 +1,21 @@
 //! Memory Lane's core, with no UI: what the desktop app and the agents' tools (CLI and MCP)
-//! share. The memory model and its storage go here.
+//! share.
 
 use std::path::PathBuf;
+
+pub mod db;
+pub mod docs;
+pub mod files;
+pub mod git;
+pub mod memory;
+pub mod projects;
+pub mod testing;
+pub mod tools;
+pub mod turns;
+
+pub use db::Db;
+pub use memory::Memory;
+pub use projects::{GLOBAL, Project};
 
 /// The name of the app's folder in the user's data.
 const APP_DIR: &str = "memory-lane";
