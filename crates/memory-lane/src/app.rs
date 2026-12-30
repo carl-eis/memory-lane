@@ -9,10 +9,11 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Button, Color32, Frame, Label, Margin, RichText, ScrollArea, Sense, Ui};
-use memory_client::{Ask, Model, State as Doing};
+use memory_client::{Ask, Model, State as Doing, View};
+use memory_core::chats::{Attached, Do};
 use memory_core::memory::transfer::Export;
 use memory_core::memory::{
     Embedder, Found, Job, JobState, Kind, NewRecord, Origin, Query, Record, Run, Settings, State,
@@ -22,7 +23,9 @@ use memory_core::tasks::{Task, today};
 use memory_core::{GLOBAL, Memory, Project};
 
 use crate::activity::Ingest;
+use crate::board::pictures::Source;
 use crate::board::{self, Act, Board, ENDINGS};
+use crate::chats::{self, Panel as Chats};
 use crate::detail::Draft;
 use crate::link::Link;
 use crate::theme;
@@ -30,6 +33,10 @@ use crate::widgets::{dim, title, warn};
 
 /// How often the window looks whether another program wrote to the database.
 const LOOK: Duration = Duration::from_secs(1);
+/// How often the daemon is told that the user looks at this window.
+const FRONT: Duration = Duration::from_secs(15);
+/// The least width that a page keeps beside the chats.
+const PAGE: f32 = 420.0;
 
 /// What the page shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +110,21 @@ pub enum Action {
     /// Ask the background service for something.
     Daemon(Ask),
     StartDaemon,
+    /// Show or hide the chats.
+    ShowChats(bool),
+    /// Show a chat, or the one that needs the user most.
+    OpenChat(Option<i64>),
+    Chat(Do),
+    NewChat {
+        project: i64,
+        task: Option<i64>,
+        draft: String,
+    },
+    /// Send something of a project with the next message.
+    Attach(i64, Attached),
+    PickChatImages(i64),
+    AddChatImages(i64, Vec<PathBuf>),
+    Notify(bool),
 }
 
 /// What was read from the database for the selected scope.
@@ -145,6 +167,12 @@ pub struct App {
     /// The tasks the search found.
     pub found_tasks: Vec<Task>,
     pub board: Board,
+    pub chats: Chats,
+    /// Whether the user is told of chats while no window is at the front.
+    pub notify: bool,
+    /// When the daemon was told that this window is at the front. `None` when it is not.
+    front: Option<Instant>,
+    file: PathBuf,
     pub selected: Option<i64>,
     pub draft: Option<Draft>,
     pub ingest: Option<Ingest>,
@@ -178,6 +206,10 @@ impl App {
             passages: Vec::new(),
             found_tasks: Vec::new(),
             board: Board::default(),
+            chats: Chats::default(),
+            notify: true,
+            front: None,
+            file: file.to_path_buf(),
             selected: None,
             draft: None,
             ingest: None,
@@ -186,6 +218,7 @@ impl App {
             said: None,
             dialog: Arc::default(),
         };
+        app.chats.open = app.memory.db().app_setting("chats")?.as_deref() == Some("on");
         app.read()?;
         Ok(app)
     }
@@ -215,6 +248,8 @@ impl App {
         self.version = self.memory.db().data_version()?;
         self.stale = false;
         self.meaning = self.memory.db().meaning();
+        self.notify = self.memory.db().notify();
+        self.chats.read(self.memory.db());
         self.data.projects = self.memory.db().projects()?;
         self.data.counts = self.memory.db().memory_counts()?;
         self.data.tasks = self.memory.db().task_counts()?;
@@ -414,6 +449,70 @@ impl App {
             }
             Action::Daemon(ask) => self.link.ask(&ask)?,
             Action::StartDaemon => self.link.start(),
+            Action::ShowChats(on) => {
+                self.chats.open = on;
+                let on = if on { "on" } else { "off" };
+                self.memory.db().set_app_setting("chats", on)?;
+            }
+            Action::OpenChat(id) => {
+                self.board.close(&self.memory);
+                let mut todo = Vec::new();
+                self.chats.show(id, &mut todo);
+                self.memory.db().set_app_setting("chats", "on")?;
+                self.act(todo, ctx);
+            }
+            Action::Chat(what) => {
+                let sent = match &what {
+                    Do::Send { chat, message } if message.text != "/compact" => Some(*chat),
+                    _ => None,
+                };
+                self.link.ask(&Ask::Chat { what })?;
+                // Only now: what could not be sent is still there.
+                if let Some(chat) = sent {
+                    self.chats.sent(chat);
+                }
+            }
+            Action::NewChat {
+                project,
+                task,
+                draft,
+            } => {
+                let what = Do::New {
+                    project,
+                    task,
+                    agent: None,
+                    draft,
+                };
+                let id = self
+                    .link
+                    .answer(&Ask::Chat { what })?
+                    .map_err(io::Error::other)?;
+                self.carry_out(Action::OpenChat(id.as_i64()), ctx)?;
+            }
+            Action::Attach(project, one) => {
+                if self.chats.chat().is_none() {
+                    let new = Action::NewChat {
+                        project,
+                        task: None,
+                        draft: String::new(),
+                    };
+                    self.carry_out(new, ctx)?;
+                }
+                self.board.close(&self.memory);
+                self.chats.attach(one);
+            }
+            Action::PickChatImages(id) => self.ask(ctx, move || {
+                rfd::FileDialog::new()
+                    .set_title("Add images to the message")
+                    .add_filter("Images", &ENDINGS)
+                    .pick_files()
+                    .map(|files| Action::AddChatImages(id, files))
+            }),
+            Action::AddChatImages(id, files) => {
+                let from = files.into_iter().map(Source::File).collect();
+                self.chats.take_images(ctx, id, from);
+            }
+            Action::Notify(on) => self.memory.db().set_notify(on)?,
             Action::Start(job) => {
                 self.memory.add_job(&job)?;
                 self.ingest = None;
@@ -566,6 +665,10 @@ impl App {
         if let Some(action) = asked {
             self.act(vec![action], ctx);
         }
+        self.chats.take(self.link.heard());
+        if let Some(why) = self.chats.poll(self.memory.db()) {
+            self.said = Some((why, true));
+        }
         match self.board.poll(&self.memory) {
             Ok(changed) => self.stale |= changed,
             Err(e) => self.said = Some((e.to_string(), true)),
@@ -581,6 +684,12 @@ impl App {
             self.said = Some((e.to_string(), true));
         }
         ctx.request_repaint_after(LOOK);
+    }
+
+    /// Do one thing, as a click would.
+    #[cfg(test)]
+    pub fn run(&mut self, action: Action, ctx: &egui::Context) {
+        self.act(vec![action], ctx);
     }
 
     fn act(&mut self, actions: Vec<Action>, ctx: &egui::Context) {
@@ -609,6 +718,14 @@ impl App {
             .size_range(160.0..=400.0)
             .frame(Frame::new().fill(theme::PANEL).inner_margin(10))
             .show(ui, |ui| self.sidebar(ui, &mut todo));
+        if self.chats.open {
+            let most = (ui.available_width() - PAGE).max(320.0);
+            egui::Panel::right("chats")
+                .default_size(460.0)
+                .size_range(320.0..=most.min(900.0))
+                .frame(Frame::new().fill(theme::PANEL).inner_margin(10))
+                .show(ui, |ui| self.chats_panel(ui, &mut todo));
+        }
         egui::Panel::top("header")
             .frame(
                 Frame::new()
@@ -640,6 +757,8 @@ impl App {
                             memory: &self.memory,
                             scope: self.scope,
                             today: today(),
+                            chats: self.chats.all(),
+                            running: self.link.state().is_some(),
                         };
                         self.board.ui(ui, &env, &mut todo);
                     });
@@ -662,6 +781,31 @@ impl App {
             }
         }
         self.act(todo, &ctx);
+    }
+
+    fn chats_panel(&mut self, ui: &mut Ui, todo: &mut Vec<Action>) {
+        let env = chats::Env {
+            projects: &self.data.projects,
+            scope: self.scope,
+            db: self.memory.db(),
+            file: &self.file,
+            running: self.link.state().is_some(),
+            starting: self.link.starting(),
+            looks: ui.input(|i| i.focused) && !self.board.over(),
+        };
+        self.chats.ui(ui, &env, todo);
+    }
+
+    /// Tell the daemon whether the user looks at this window: it notifies them when not.
+    fn say_front(&mut self, ctx: &egui::Context) {
+        let on = ctx.input(|i| i.focused && i.viewport().minimized != Some(true));
+        let due = match self.front {
+            None => on,
+            Some(at) => !on || at.elapsed() > FRONT,
+        };
+        if due && self.link.ask(&Ask::Front { on }).is_ok() {
+            self.front = on.then(Instant::now);
+        }
     }
 
     fn sidebar(&mut self, ui: &mut Ui, todo: &mut Vec<Action>) {
@@ -740,6 +884,23 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let tally = self.chats.tally().text();
+                let text = if tally.is_empty() {
+                    "Chat".to_string()
+                } else {
+                    format!("Chat · {tally}")
+                };
+                let open = self.chats.open;
+                if crate::board::pieces::btn(ui, &text, open)
+                    .on_hover_text("The chats with agents, beside every page")
+                    .clicked()
+                {
+                    todo.push(if open {
+                        Action::ShowChats(false)
+                    } else {
+                        Action::OpenChat(None)
+                    });
+                }
                 if self.page == Page::Memories {
                     self.meaning(ui, todo);
                 }
@@ -780,20 +941,25 @@ impl App {
 
     /// Come to the front when the tray's icon was clicked.
     fn come_forward(&mut self, ctx: &egui::Context) {
-        let Some(tasks) = self.link.shown() else {
+        let Some(view) = self.link.shown() else {
             return;
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        if tasks {
-            self.act(vec![Action::Go(Scope::All)], ctx);
-            self.show_tasks();
-        }
+        self.view(view, ctx);
     }
 
-    /// The tasks of all projects, which the tray's menu asks for.
-    pub fn show_tasks(&mut self) {
-        self.page = Page::Tasks;
+    /// Show what the tray's menu or a notification asks for.
+    pub fn view(&mut self, view: View, ctx: &egui::Context) {
+        match view {
+            View::Window => {}
+            View::Tasks => {
+                self.act(vec![Action::Go(Scope::All)], ctx);
+                self.page = Page::Tasks;
+            }
+            View::Chats => self.act(vec![Action::OpenChat(None)], ctx),
+            View::Chat(id) => self.act(vec![Action::OpenChat(Some(id))], ctx),
+        }
     }
 
     fn status_line(&self, ui: &mut Ui, todo: &mut Vec<Action>) {
@@ -891,6 +1057,19 @@ impl eframe::App for App {
     /// Also called while the window is minimised, when nothing is drawn.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.come_forward(ctx);
+        self.say_front(ctx);
+    }
+
+    fn on_exit(&mut self) {
+        // The daemon keeps what is typed, and notifies from now on.
+        let mut todo = Vec::new();
+        self.chats.keep_draft(&mut todo);
+        for action in todo {
+            if let Action::Chat(what) = action {
+                let _ = self.link.ask(&Ask::Chat { what });
+            }
+        }
+        let _ = self.link.ask(&Ask::Front { on: false });
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {

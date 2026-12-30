@@ -1,6 +1,7 @@
 //! What works beside the core: the model for search by meaning, and (for the daemon)
 //! the service that keeps documents indexed and runs the extractor.
 
+pub mod chats;
 pub mod embed;
 pub mod extract;
 pub mod service;

@@ -5,6 +5,7 @@
 mod activity;
 mod app;
 mod board;
+mod chats;
 mod detail;
 mod link;
 mod list;
@@ -42,10 +43,11 @@ fn main() -> eframe::Result {
             let file = memory_core::db::default_file()?;
             let link = link::Link::open(&file, &cc.egui_ctx);
             let mut app = app::App::new(&file, link)?;
-            // The tray's menu opens it on the tasks.
-            if std::env::args().any(|arg| arg == "--tasks") {
-                app.show_tasks();
-            }
+            // The tray's menu and a notification say what to open it on.
+            app.view(
+                memory_client::View::from_args(std::env::args()),
+                &cc.egui_ctx,
+            );
             Ok(Box::new(app))
         }),
     )

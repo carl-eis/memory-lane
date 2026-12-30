@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 memory-core.workspace = true
 serde_json.workspace = true
+# The images of a chat, as the agents take them.
+base64 = "0.22"
 # Search by meaning: a small model on ONNX Runtime, which is downloaded when this is built
 # and linked in. The model itself is downloaded when the user turns it on. fancy-regex keeps
 # the tokenizer free of C code; rustls, so that no OpenSSL is needed on Linux.

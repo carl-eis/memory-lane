@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use interprocess::local_socket::{Name, Stream, prelude::*};
+use memory_core::chats::{Do, Happened, Tally};
 use memory_core::memory::{Agent, Embedder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,49 @@ pub struct State {
     pub overdue: usize,
     /// Whether it starts at login. `None` where that cannot be told.
     pub at_login: Option<bool>,
+    /// What the open chats are doing.
+    pub chats: Tally,
+}
+
+/// What a window is to show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum View {
+    /// What it shows now.
+    #[default]
+    Window,
+    /// The tasks of all projects.
+    Tasks,
+    Chats,
+    Chat(i64),
+}
+
+impl View {
+    /// As the desktop app's arguments.
+    pub fn args(self) -> Vec<String> {
+        match self {
+            Self::Window => Vec::new(),
+            Self::Tasks => vec!["--tasks".into()],
+            Self::Chats => vec!["--chats".into()],
+            Self::Chat(id) => vec!["--chat".into(), id.to_string()],
+        }
+    }
+
+    pub fn from_args(args: impl Iterator<Item = String>) -> Self {
+        let args: Vec<String> = args.collect();
+        let has = |flag: &str| args.iter().position(|arg| arg == flag);
+        if let Some(at) = has("--chat")
+            && let Some(id) = args.get(at + 1).and_then(|id| id.parse().ok())
+        {
+            Self::Chat(id)
+        } else if has("--chats").is_some() {
+            Self::Chats
+        } else if has("--tasks").is_some() {
+            Self::Tasks
+        } else {
+            Self::Window
+        }
+    }
 }
 
 /// A question or a wish.
@@ -99,7 +143,16 @@ pub enum Ask {
     },
     /// Bring the window to the front, or open one.
     Show {
-        tasks: bool,
+        view: View,
+    },
+    /// Something about a chat. [`Do::New`] is answered with its number.
+    Chat {
+        what: Do,
+    },
+    /// Whether a window is what the user looks at: they are not notified then. It is said
+    /// again now and then, so that a window that crashed does not count for long.
+    Front {
+        on: bool,
     },
     /// End the daemon. A run that goes on is stopped.
     Quit,
@@ -109,10 +162,12 @@ pub enum Ask {
 #[serde(rename_all = "snake_case")]
 pub enum Event {
     State(State),
-    /// Come to the front, and show the tasks of all projects when that is asked.
+    /// Come to the front.
     Show {
-        tasks: bool,
+        view: View,
     },
+    /// Told to windows only.
+    Chat(Happened),
     /// Nothing happened. Sent now and then, to find out who is gone.
     StillHere,
 }
@@ -337,6 +392,22 @@ mod tests {
         let state: State = serde_json::from_str(r#"{"doing":"x","new":1}"#).unwrap();
         assert_eq!(state.doing, "x");
         assert_eq!(state.model, Model::Off);
+    }
+
+    #[test]
+    fn a_view_goes_through_the_arguments() {
+        for view in [View::Window, View::Tasks, View::Chats, View::Chat(7)] {
+            assert_eq!(View::from_args(view.args().into_iter()), view);
+        }
+        let what = Do::Answer {
+            chat: 1,
+            ask: "a".into(),
+            decision: memory_core::chats::Decision::Allow,
+        };
+        let mut line = Vec::new();
+        write_line(&mut line, &Ask::Chat { what: what.clone() }).unwrap();
+        let read: Ask = read_line(&mut line.as_slice()).unwrap();
+        assert_eq!(read, Ask::Chat { what });
     }
 
     #[test]

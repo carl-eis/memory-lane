@@ -187,11 +187,15 @@ impl Db {
             return Err(io::Error::other("the global memories cannot be removed"));
         }
         let tasks = self.tasks(Some(id))?;
+        let chats = self.chats_of(id)?;
         self.conn()
             .execute("DELETE FROM projects WHERE id = ?1", [id])
             .map_err(error)?;
         for task in tasks {
             self.drop_images(task.id);
+        }
+        for chat in chats {
+            let _ = std::fs::remove_dir_all(self.chat_folder(chat));
         }
         Ok(())
     }

@@ -7,10 +7,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use memory_client::{Answer, Ask, Event, Model, State, VERSION};
+use memory_client::{Answer, Ask, Event, Model, State, VERSION, View};
+use memory_core::chats::{Chat, Happened, Tally};
 use memory_core::memory::Embedder;
 use memory_core::tasks::{midnight, today};
 use memory_core::{Db, GLOBAL, Memory};
+use memory_service::chats::{Agents, Alert, Chats, News as Said};
 use memory_service::extract::Runner;
 use memory_service::service::Service;
 use serde_json::json;
@@ -21,7 +23,12 @@ const LOOK: Duration = Duration::from_secs(1);
 const RECOUNT: Duration = Duration::from_secs(60);
 /// A window that was started this recently is still opening.
 const OPENING: Duration = Duration::from_secs(4);
+/// How long a window that said it is at the front counts as that.
+const FRONT: Duration = Duration::from_secs(40);
 
+/// Called when a notification is clicked.
+pub type Clicked = Box<dyn Fn() + Send + Sync>;
+pub type Notify = dyn Fn(Alert, Clicked) + Send + Sync;
 pub type Load = dyn Fn() -> Result<Arc<dyn Embedder>, String> + Send + Sync;
 
 /// What the daemon does outside itself. Tests put something else in its place.
@@ -30,8 +37,12 @@ pub struct World {
     /// Whether the model is on this machine.
     pub downloaded: fn() -> bool,
     pub load: Box<Load>,
-    /// Open the desktop app, on the tasks or not.
-    pub open: Box<dyn Fn(bool) -> io::Result<()> + Send + Sync>,
+    /// Open the desktop app.
+    pub open: Box<dyn Fn(View) -> io::Result<()> + Send + Sync>,
+    /// The agents of the chats.
+    pub agents: Arc<dyn Agents>,
+    /// Show a notification, and call back when it is clicked.
+    pub notify: Box<Notify>,
     pub login: Option<Box<dyn Login>>,
 }
 
@@ -56,6 +67,14 @@ struct Watcher {
     tx: Sender<Letter>,
 }
 
+/// Those who watch, and the chats as they were told of last: under one lock, so that who
+/// comes misses nothing.
+#[derive(Default)]
+struct Watchers {
+    all: Vec<Watcher>,
+    chats: Vec<Chat>,
+}
+
 #[derive(Default)]
 struct Slot {
     model: Model,
@@ -71,7 +90,10 @@ pub struct Host {
     service: Mutex<Option<Service>>,
     model: Mutex<Slot>,
     state: Mutex<State>,
-    watchers: Mutex<Vec<Watcher>>,
+    watchers: Mutex<Watchers>,
+    chats: Mutex<Option<Chats>>,
+    /// Until when a window counts as the one the user looks at.
+    front: Mutex<Option<Instant>>,
     opened: Mutex<Option<Instant>>,
     /// Wakes the thread that sees what changed.
     wake: Mutex<Option<Sender<()>>>,
@@ -102,10 +124,19 @@ impl Host {
             model: Mutex::default(),
             state: Mutex::default(),
             watchers: Mutex::default(),
+            chats: Mutex::default(),
+            front: Mutex::default(),
             opened: Mutex::default(),
             wake: Mutex::new(Some(wake)),
             tell: Box::new(tell),
         });
+        let hears = Arc::downgrade(&host);
+        let chats = Chats::start(file, Arc::clone(&host.world.agents), move |said| {
+            if let Some(host) = hears.upgrade() {
+                host.chat_said(said);
+            }
+        })?;
+        *hold(&host.chats) = Some(chats);
         let mut eye = Eye::new(&host)?;
         eye.look(&host)?;
         let watching = Arc::downgrade(&host);
@@ -190,14 +221,23 @@ impl Host {
                 Ok(json!(embedder.embed(&texts)?))
             }
             Ask::NotReady { agent, model } => Ok(json!(self.world.runner.not_ready(agent, &model))),
-            Ask::Show { tasks } => self.show(tasks).map(|()| json!(null)).map_err(said),
+            Ask::Show { view } => self.show(view).map(|()| json!(null)).map_err(said),
+            Ask::Chat { what } => match &*hold(&self.chats) {
+                Some(chats) => chats.ask(what),
+                None => Err("The daemon is ending.".into()),
+            },
+            Ask::Front { on } => {
+                *hold(&self.front) = on.then(|| Instant::now() + FRONT);
+                Ok(json!(null))
+            }
             Ask::Watch { .. } | Ask::Quit => Err("not a question".into()),
         }
     }
 
     /// Bring the last window that was opened to the front, or open one.
-    pub fn show(&self, tasks: bool) -> io::Result<()> {
+    pub fn show(&self, view: View) -> io::Result<()> {
         let windows: Vec<Sender<Letter>> = hold(&self.watchers)
+            .all
             .iter()
             .rev()
             .filter(|w| w.window)
@@ -206,7 +246,7 @@ impl Host {
         for window in windows {
             let (tx, delivered) = mpsc::channel();
             // One that was closed is found out only by writing to it.
-            if window.send((Event::Show { tasks }, Some(tx))).is_ok()
+            if window.send((Event::Show { view }, Some(tx))).is_ok()
                 && delivered.recv_timeout(memory_client::SOON) == Ok(true)
             {
                 return Ok(());
@@ -216,7 +256,7 @@ impl Host {
         if opened.is_some_and(|at| at.elapsed() < OPENING) {
             return Ok(());
         }
-        (self.world.open)(tasks)?;
+        (self.world.open)(view)?;
         *opened = Some(Instant::now());
         Ok(())
     }
@@ -227,17 +267,64 @@ impl Host {
         // Both at once, so that no change falls between them.
         let state = hold(&self.state);
         let _ = tx.send((Event::State(state.clone()), None));
-        hold(&self.watchers).push(Watcher { window, tx });
+        let mut watchers = hold(&self.watchers);
+        if window {
+            let chats = Happened::Chats(watchers.chats.clone());
+            let _ = tx.send((Event::Chat(chats), None));
+        }
+        watchers.all.push(Watcher { window, tx });
         rx
+    }
+
+    /// Pass on what a chat tells.
+    fn chat_said(self: &Arc<Self>, said: Said) {
+        match said {
+            Said::Happened(happened) => {
+                let mut watchers = hold(&self.watchers);
+                let mut counted = false;
+                if let Happened::Chats(chats) = &happened {
+                    counted = Tally::of(chats) != Tally::of(&watchers.chats);
+                    watchers.chats.clone_from(chats);
+                }
+                let tell = |w: &Watcher| {
+                    !w.window || w.tx.send((Event::Chat(happened.clone()), None)).is_ok()
+                };
+                watchers.all.retain(tell);
+                drop(watchers);
+                if counted {
+                    self.wake();
+                }
+            }
+            Said::Learn => self.poke(),
+            Said::Alert(alert) => {
+                let looks = hold(&self.front).is_some_and(|until| Instant::now() < until);
+                if looks || !Db::open(&self.file).is_ok_and(|db| db.notify()) {
+                    return;
+                }
+                let (host, view) = (Arc::downgrade(self), View::Chat(alert.chat));
+                let clicked = move || {
+                    let Some(host) = host.upgrade() else { return };
+                    // Not on the system's thread.
+                    std::thread::spawn(move || {
+                        if let Err(e) = host.show(view) {
+                            eprintln!("the window could not be shown: {e}");
+                        }
+                    });
+                };
+                (self.world.notify)(alert, Box::new(clicked));
+            }
+        }
     }
 
     /// End the work: a run that goes on is stopped and written down.
     pub fn end(&self) {
+        let chats = hold(&self.chats).take();
+        drop(chats);
         *hold(&self.wake) = None;
         let service = hold(&self.service).take();
         drop(service);
         // Their connections close, which is how they find out.
-        hold(&self.watchers).clear();
+        hold(&self.watchers).all.clear();
     }
 
     pub fn quit(&self) {
@@ -326,6 +413,7 @@ impl Eye {
                 (status.doing, status.error, status.to_embed);
         }
         state.model = hold(&host.model).model.clone();
+        state.chats = Tally::of(&hold(&host.watchers).chats);
         let version = Some(db.data_version()?);
         if self.version != version || self.counted.is_none_or(|at| at.elapsed() >= RECOUNT) {
             let day = today();
@@ -345,7 +433,11 @@ impl Eye {
             return Ok(());
         }
         now.clone_from(&state);
-        hold(&host.watchers).retain(|w| w.tx.send((Event::State(state.clone()), None)).is_ok());
+        let mut watchers = hold(&host.watchers);
+        watchers
+            .all
+            .retain(|w| w.tx.send((Event::State(state.clone()), None)).is_ok());
+        drop(watchers);
         drop(now);
         (host.tell)(News::State(Box::new(state)));
         Ok(())

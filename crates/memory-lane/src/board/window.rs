@@ -9,20 +9,15 @@ use eframe::egui::{
 };
 use memory_core::tasks::{Comment, Event, Image, Priority, Task, YOU, now};
 
+use super::pictures::is_image;
 use super::pieces::*;
 use super::{
-    Action, Board, ENDINGS, Env, Found, Picture, Query, Source, State, Step, Thing, act, canon,
-    change, pick_day,
+    Action, Board, Env, Found, Picture, Query, Source, State, Step, Thing, act, canon, change,
+    pick_day,
 };
 use crate::{markdown, theme};
 
 const SIDE_W: f32 = 320.0;
-
-fn is_image(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| ENDINGS.contains(&e.to_lowercase().as_str()))
-}
 
 /// A field that is done with Enter. `Some` once, with what was typed.
 fn entered(ui: &mut Ui, text: &mut String, hint: &str) -> Option<String> {
@@ -714,7 +709,8 @@ impl Board {
     /// The right column.
     fn side(&mut self, ui: &mut Ui, env: &Env<'_>, task: &Task, todo: &mut Vec<Action>) {
         let id = task.id;
-        side_section(ui, true, |ui| self.plan(ui, env, task, todo));
+        side_section(ui, true, |ui| Self::work(ui, env, task, todo));
+        side_section(ui, false, |ui| self.plan(ui, env, task, todo));
         side_section(ui, false, |ui| self.about(ui, env, task, todo));
         side_section(ui, false, |ui| self.memories(ui, task, todo));
         side_section(ui, false, |ui| {
@@ -767,6 +763,65 @@ impl Board {
                 }
             });
         });
+    }
+
+    /// Have an agent work on it.
+    fn work(ui: &mut Ui, env: &Env<'_>, task: &Task, todo: &mut Vec<Action>) {
+        // The newest of its chats.
+        let chat = env
+            .chats
+            .iter()
+            .filter(|c| c.task == Some(task.id))
+            .max_by_key(|c| c.updated);
+        let folder = env.project(task.project).is_some_and(|p| p.root.is_some());
+        let why = if folder {
+            "The background service runs the chats, and it is not running."
+        } else {
+            "An agent works in a project's folder. Move the task to a project that has one."
+        };
+        let can = folder && env.running;
+        let new = Action::NewChat {
+            project: task.project,
+            task: Some(task.id),
+            draft: format!("Work on the task “{}”.", one_line(&task.title, 200)),
+        };
+        ui.add_enabled_ui(can, |ui| {
+            ui.horizontal(|ui| {
+                let Some(chat) = chat else {
+                    if btn(ui, "Work on this", true)
+                        .on_hover_text(
+                            "Open a chat with an agent that has this task. Nothing is sent \
+                             until you say so.",
+                        )
+                        .on_disabled_hover_text(why)
+                        .clicked()
+                    {
+                        todo.push(new);
+                    }
+                    return;
+                };
+                if btn(ui, "Show the chat", true)
+                    .on_hover_text(chat.name())
+                    .on_disabled_hover_text(why)
+                    .clicked()
+                {
+                    todo.push(Action::OpenChat(Some(chat.id)));
+                }
+                if btn(ui, "New chat", false)
+                    .on_disabled_hover_text(why)
+                    .clicked()
+                {
+                    todo.push(new);
+                }
+            });
+        });
+        if can
+            && link(ui, "Add to the chat", theme::MUTED)
+                .on_hover_text("Send it with the next message of the chat that is shown")
+                .clicked()
+        {
+            todo.push(Action::Attach(task.project, crate::chats::of_task(task)));
+        }
     }
 
     /// The priority, the day it is due, and the project.

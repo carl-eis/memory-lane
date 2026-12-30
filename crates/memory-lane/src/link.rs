@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use memory_client::{Ask, Daemon, Event, Remote, SOON, State, Watch, ensure};
+use memory_client::{Answer, Ask, Daemon, Event, Remote, SOON, State, View, Watch, ensure};
+use memory_core::chats::Happened;
 use memory_core::memory::Agent;
 
 /// How often a daemon that is gone is looked for.
@@ -26,9 +27,18 @@ struct News {
     starting: bool,
     /// Why it could not be started.
     error: Option<String>,
-    /// The window was asked to the front, on the tasks or not.
-    show: Option<bool>,
+    /// The window was asked to the front.
+    show: Option<View>,
+    /// What the chats told since it was last looked at. `None` is the daemon's end.
+    chats: Vec<Option<Happened>>,
+    /// In a test, what was asked of a daemon that is not there.
+    #[cfg(test)]
+    asked: Vec<Ask>,
 }
+
+/// The number a chat gets in a test.
+#[cfg(test)]
+pub const NEW: i64 = 7;
 
 type Known = HashMap<(Agent, String), (Option<String>, Instant)>;
 
@@ -88,13 +98,17 @@ impl Link {
                             news.state = Some(state);
                             news.error = None;
                         }
-                        Event::Show { tasks } => news.show = Some(tasks),
+                        Event::Show { view } => news.show = Some(view),
+                        Event::Chat(happened) => news.chats.push(Some(happened)),
                         Event::StillHere => continue,
                     }
                     drop(news);
                     ctx.request_repaint();
                 }
-                hold(&news).state = None;
+                let mut gone = hold(&news);
+                gone.state = None;
+                gone.chats.push(None);
+                drop(gone);
                 ctx.request_repaint();
             }
         });
@@ -113,9 +127,13 @@ impl Link {
         hold(&self.news).error.clone()
     }
 
-    /// Whether the window was asked to the front since this was last called, and if so
-    /// whether on the tasks.
-    pub fn shown(&self) -> Option<bool> {
+    /// What the chats told since this was last called.
+    pub fn heard(&self) -> Vec<Option<Happened>> {
+        std::mem::take(&mut hold(&self.news).chats)
+    }
+
+    /// What the window was asked to the front with since this was last called.
+    pub fn shown(&self) -> Option<View> {
         hold(&self.news).show.take()
     }
 
@@ -128,13 +146,22 @@ impl Link {
 
     /// Ask for something that is done at once.
     pub fn ask(&self, ask: &Ask) -> io::Result<()> {
+        self.answer(ask)?.map(|_| ()).map_err(io::Error::other)
+    }
+
+    /// Ask for something, and hear what comes of it.
+    pub fn answer(&self, ask: &Ask) -> io::Result<Answer> {
         if hold(&self.news).state.is_none() {
             return Err(io::Error::other("The background service is not running."));
         }
-        self.daemon
-            .ask(ask, SOON)?
-            .map(|_| ())
-            .map_err(io::Error::other)
+        #[cfg(test)]
+        if self.start.is_none() {
+            hold(&self.news).asked.push(ask.clone());
+            // The number of a new chat.
+            return Ok(Ok(serde_json::json!(NEW)));
+        }
+        // An agent that is started, or a message with large images, takes a moment.
+        self.daemon.ask(ask, SOON * 4)
     }
 
     /// Say that there may be work. Without a daemon it is found when one starts.
@@ -178,5 +205,16 @@ impl Link {
     #[cfg(test)]
     pub fn put(&self, state: State) {
         hold(&self.news).state = Some(state);
+    }
+
+    #[cfg(test)]
+    pub fn tell(&self, happened: Happened) {
+        hold(&self.news).chats.push(Some(happened));
+    }
+
+    /// What was asked since this was last called.
+    #[cfg(test)]
+    pub fn asked(&self) -> Vec<Ask> {
+        std::mem::take(&mut hold(&self.news).asked)
     }
 }

@@ -18,7 +18,7 @@ use memory_core::tools::tools_for;
 use serde_json::{Value, json};
 
 /// The name the agents know the MCP server by.
-const SERVER: &str = "memory-lane";
+pub(crate) const SERVER: &str = "memory-lane";
 /// The name of opencode's agent for a run.
 const OPENCODE_AGENT: &str = "memory-lane-extractor";
 /// How long one run may take.
@@ -281,7 +281,7 @@ fn short(text: Option<&str>, otherwise: &str) -> String {
 
 /// End a program with everything it started: `opencode.cmd` starts the real one, and a run
 /// that goes on unseen goes on spending.
-fn end(child: &mut Child) {
+pub(crate) fn end(child: &mut Child) {
     let id = child.id().to_string();
     let mut command = if cfg!(windows) {
         let mut command = Command::new("taskkill");

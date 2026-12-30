@@ -15,7 +15,11 @@ pub const DB_FILE: &str = "memory.db";
 
 /// The schema, one step per version. A step is never changed once released: a new one is
 /// added, and `PRAGMA user_version` says how many a database has had.
-const MIGRATIONS: &[&str] = &[crate::memory::SCHEMA, crate::tasks::SCHEMA];
+const MIGRATIONS: &[&str] = &[
+    crate::memory::SCHEMA,
+    crate::tasks::SCHEMA,
+    crate::chats::SCHEMA,
+];
 
 /// SQLite's error as this crate reports its own.
 pub fn error(e: rusqlite::Error) -> io::Error {
@@ -100,6 +104,15 @@ impl Db {
 
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+
+    /// The folder the database is in, with what is kept beside it.
+    pub fn folder(&self) -> PathBuf {
+        self.conn
+            .path()
+            .and_then(|file| Path::new(file).parent())
+            .unwrap_or(Path::new("."))
+            .to_path_buf()
     }
 
     /// Run `work` with the write lock held: all of it is written, or none. Inside another

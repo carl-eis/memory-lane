@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use memory_client::{Ask, Daemon, Event, Lock, Model, SOON, State, Watch, running, stop};
+use memory_client::{Ask, Daemon, Event, Lock, Model, SOON, State, View, Watch, running, stop};
+use memory_core::chats::{Do, Happened, Item, Message, Status};
 use memory_core::memory::{Agent, Embedder, WordHash};
 use memory_core::tasks::{Task, YOU};
 use memory_core::testing::{clear, db, scratch};
 use memory_core::{Db, GLOBAL};
+use memory_service::chats::Alert;
 use memory_service::extract::Programs;
 
 use crate::AtLogin;
@@ -31,7 +33,8 @@ impl Login for Switch {
 
 /// A daemon without a tray, which ends when it is told to.
 struct Running {
-    opened: Arc<Mutex<Vec<bool>>>,
+    opened: Arc<Mutex<Vec<View>>>,
+    alerts: Arc<Mutex<Vec<Alert>>>,
     login: Arc<AtomicBool>,
     loads: Arc<AtomicUsize>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -39,7 +42,13 @@ struct Running {
 }
 
 fn start(file: &Path) -> Running {
-    let opened: Arc<Mutex<Vec<bool>>> = Arc::default();
+    start_with(file, Programs::default())
+}
+
+fn start_with(file: &Path, agents: Programs) -> Running {
+    let opened: Arc<Mutex<Vec<View>>> = Arc::default();
+    let alerts: Arc<Mutex<Vec<Alert>>> = Arc::default();
+    let told = Arc::clone(&alerts);
     let login = Arc::new(AtomicBool::new(false));
     let loads = Arc::new(AtomicUsize::new(0));
     let (windows, tries) = (Arc::clone(&opened), Arc::clone(&loads));
@@ -53,9 +62,15 @@ fn start(file: &Path) -> Running {
             }
             Ok(Arc::new(WordHash) as Arc<dyn Embedder>)
         }),
-        open: Box::new(move |tasks| {
-            windows.lock().unwrap().push(tasks);
+        open: Box::new(move |view| {
+            windows.lock().unwrap().push(view);
             Ok(())
+        }),
+        agents: Arc::new(agents),
+        // The user clicks at once.
+        notify: Box::new(move |alert, clicked| {
+            told.lock().unwrap().push(alert);
+            clicked();
         }),
         login: Some(Box::new(Switch(Arc::clone(&login)))),
     };
@@ -73,6 +88,7 @@ fn start(file: &Path) -> Running {
     });
     Running {
         opened,
+        alerts,
         login,
         loads,
         thread: Some(thread),
@@ -192,12 +208,19 @@ fn a_window_that_is_open_comes_to_the_front_and_else_one_is_opened() {
     let file = db(&root);
     let going = start(&file);
     let daemon = Daemon::new(&file);
-    let show = |tasks| daemon.ask(&Ask::Show { tasks }, SOON * 3).unwrap().unwrap();
+    let show = || {
+        let ask = Ask::Show { view: View::Tasks };
+        daemon.ask(&ask, SOON * 3).unwrap().unwrap()
+    };
     // Something that only watches is no window.
     let mut watch = Watch::start(&file, false).unwrap();
-    show(true);
-    show(true);
-    assert_eq!(*going.opened.lock().unwrap(), [true], "not two at once");
+    show();
+    show();
+    assert_eq!(
+        *going.opened.lock().unwrap(),
+        [View::Tasks],
+        "not two at once"
+    );
     let mut window = Watch::start(&file, true).unwrap();
     let mut closed = Watch::start(&file, true).unwrap();
     until(&mut window, "a state", |_| true);
@@ -205,10 +228,10 @@ fn a_window_that_is_open_comes_to_the_front_and_else_one_is_opened() {
     drop(closed);
     // The system takes a moment to close it.
     std::thread::sleep(Duration::from_millis(300));
-    show(true);
+    show();
     loop {
-        if let Event::Show { tasks } = window.wait().unwrap() {
-            assert!(tasks);
+        if let Event::Show { view } = window.wait().unwrap() {
+            assert_eq!(view, View::Tasks);
             break;
         }
     }
@@ -219,6 +242,114 @@ fn a_window_that_is_open_comes_to_the_front_and_else_one_is_opened() {
     for watch in [&mut watch, &mut window] {
         while watch.wait().is_ok() {}
     }
+    clear(&root);
+}
+
+/// A program that says what Claude Code would, whatever it is told.
+fn stand_in(folder: &Path) -> PathBuf {
+    let lines = [
+        r#"{"type":"system","subtype":"init","session_id":"ses","model":"m"}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello."}]}}"#,
+        r#"{"type":"result","subtype":"success","total_cost_usd":0.5}"#,
+    ];
+    if cfg!(windows) {
+        let says: String = lines.iter().map(|l| format!("echo {l}\r\n")).collect();
+        let file = folder.join("claude.cmd");
+        let text = format!("@echo off\r\nset /p x=\r\n{says}ping -n 60 127.0.0.1 >nul\r\n");
+        std::fs::write(&file, text).unwrap();
+        return file;
+    }
+    let says: String = lines.iter().map(|l| format!("echo '{l}'\n")).collect();
+    let file = folder.join("claude");
+    std::fs::write(&file, format!("#!/bin/sh\nread x\n{says}sleep 60\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    file
+}
+
+#[test]
+fn a_chat_goes_on_without_a_window_and_tells_when_it_is_done() {
+    let root = scratch("daemon-chat");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = db(&root);
+    let agents = Programs {
+        claude: Some(stand_in(&root)),
+        ..Programs::default()
+    };
+    let going = start_with(&file, agents);
+    let daemon = Daemon::new(&file);
+    let project = Db::open(&file).unwrap().add_project(&root).unwrap().id;
+    let new = |project| Ask::Chat {
+        what: Do::New {
+            project,
+            task: None,
+            agent: Some(Agent::ClaudeCode),
+            draft: String::new(),
+        },
+    };
+    assert!(daemon.ask(&new(GLOBAL), SOON).unwrap().is_err());
+    let send = |chat| {
+        let message = Message {
+            text: "Hi".into(),
+            ..Message::default()
+        };
+        let what = Do::Send { chat, message };
+        daemon.ask(&Ask::Chat { what }, SOON).unwrap().unwrap();
+    };
+    let waited = |what: &str, right: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !right() {
+            assert!(started.elapsed() < Duration::from_secs(20), "never: {what}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let chat: i64 = daemon.get(&new(project), SOON).unwrap();
+    send(chat);
+    waited("a click", &|| {
+        going.opened.lock().unwrap().contains(&View::Chat(chat))
+    });
+    assert_eq!(going.alerts.lock().unwrap()[0].text, "Hello.");
+    waited("a mark", &|| daemon.state().unwrap().chats.unread == 1);
+
+    // A window that comes later is told of it, and then of all that is new.
+    let mut window = Watch::start(&file, true).unwrap();
+    let on = Ask::Front { on: true };
+    daemon.ask(&on, SOON).unwrap().unwrap();
+    loop {
+        if let Event::Chat(Happened::Chats(chats)) = window.wait().unwrap() {
+            assert_eq!((chats[0].id, chats[0].cost), (chat, 0.5));
+            break;
+        }
+    }
+    let second: i64 = daemon.get(&new(project), SOON).unwrap();
+    send(second);
+    let mut said = false;
+    loop {
+        match window.wait().unwrap() {
+            Event::Chat(Happened::Item { chat, item, .. }) if chat == second => {
+                said |= item
+                    == Item::Text {
+                        text: "Hello.".into(),
+                    };
+            }
+            Event::Chat(Happened::Chats(chats)) => {
+                let it = chats.iter().find(|c| c.id == second).unwrap();
+                if it.status == Status::Idle {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(said, "what was said comes before the end");
+    std::thread::sleep(Duration::from_millis(200));
+    let count = going.alerts.lock().unwrap().len();
+    assert_eq!(count, 1, "nobody is notified of what they look at");
+    drop((going, daemon));
+    while window.wait().is_ok() {}
     clear(&root);
 }
 

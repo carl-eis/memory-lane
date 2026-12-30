@@ -1,5 +1,7 @@
 //! The window, driven without one: widgets are found by their label and clicked.
 
+mod chats;
+
 use std::path::{Path, PathBuf};
 
 use eframe::egui;

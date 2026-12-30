@@ -372,6 +372,12 @@ impl Thumbs {
 /// The files the image button offers and a drop takes, by their ending.
 pub const ENDINGS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 
+pub fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ENDINGS.contains(&e.to_lowercase().as_str()))
+}
+
 /// Where an image comes from.
 pub enum Source {
     /// The clipboard's image.

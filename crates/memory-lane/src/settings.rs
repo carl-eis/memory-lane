@@ -76,6 +76,22 @@ impl App {
         });
         ui.add_space(8.0);
         card(ui, |ui| {
+            title(ui, "Chats");
+            let mut on = self.notify;
+            if ui
+                .checkbox(&mut on, "Notify me when a chat needs me or is finished")
+                .clicked()
+            {
+                todo.push(Action::Notify(on));
+            }
+            dim(
+                ui,
+                "Only while no window of Memory Lane is at the front. The tray's icon has a mark \
+                 for it either way.",
+            );
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| {
             title(ui, "Search");
             ui.horizontal(|ui| self.meaning(ui, todo));
             dim(

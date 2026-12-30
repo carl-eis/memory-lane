@@ -4,6 +4,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, Layout, Rect, RichText, Role, Sense, Stroke, Ui, UiBuilder, pos2,
     vec2,
 };
+pub use memory_core::chats::one_line;
 use memory_core::tasks::{Date, Label, Priority, YOU};
 
 use crate::theme;
@@ -427,16 +428,6 @@ pub fn age(then: i64, now: i64) -> String {
         s @ 86_400..2_678_400 => format!("{} d ago", s / 86_400),
         _ => memory_core::memory::day(then / 1000),
     }
-}
-
-/// `text` on one line, cut after `max` characters.
-pub fn one_line(text: &str, max: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= max {
-        return text;
-    }
-    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
-    format!("{}…", cut.trim_end())
 }
 
 /// Pick a day in a menu: the near ones by name, the others in a month. `Some(None)` takes

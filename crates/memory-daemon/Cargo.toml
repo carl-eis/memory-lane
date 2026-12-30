@@ -27,6 +27,15 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # The event loop that the tray needs there. Without a window.
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
+[target.'cfg(windows)'.dependencies]
+# Notifications, and the name they are shown under.
+tauri-winrt-notification = "0.9"
+windows-registry = "0.6"
+
+[target.'cfg(not(windows))'.dependencies]
+# Notifications: D-Bus on Linux (zbus, no C library), the system's centre on macOS.
+notify-rust = "4.19"
+
 [build-dependencies]
 # The app icon in the Windows executable (build.rs).
 winresource = "0.1"

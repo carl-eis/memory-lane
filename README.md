@@ -12,14 +12,18 @@ projects.
 - **Tasks** are cards on a board: one for each project with lanes of your own, and one that shows
   what is open in all of them. A task has a description, a checklist, labels, a priority, a day it
   is due, images and comments, and says what it is about. Tasks and memories link both ways.
+- **Chats** with Claude Code or opencode sit in a panel beside every page. "Work on this" in a
+  task opens one that has the task. See [Chats](#chats).
 - **Documents** (a project's Markdown) are indexed, so that a search finds them too.
 - **Search** finds memories, tasks and passages by words, and by meaning once that is turned on.
 - **Learning** (off until turned on, per project) has Claude Code or opencode read documents
-  and tasks that are done, and write down what matters, within a daily spend limit.
-- **File origins** record which session and request a file came from. The plugins that report
-  this are not built yet; until then `mlane turn` takes it by hand.
+  and tasks that are done, and what agents did in chats, and write down what matters, within a
+  daily spend limit.
+- **File origins** record which session and request a file came from. Chats report it by
+  themselves. The plugins that do so for agents in a terminal are not built yet; until then
+  `mlane turn` takes it by hand.
 
-Everything is in one SQLite file, `memory.db`, with the images of tasks in `task-images` beside
+Everything is in one SQLite file, `memory.db`, with images in `task-images` and `chats` beside
 it, in `%APPDATA%\memory-lane` (Windows),
 `~/Library/Application Support/memory-lane` (macOS) or `~/.local/share/memory-lane` (Linux).
 `MEMORY_LANE_DB` names another one.
@@ -27,8 +31,8 @@ it, in `%APPDATA%\memory-lane` (Windows),
 ## The programs
 
 - `memory-laned`, the daemon, indexes documents, learns, and holds the model for search by
-  meaning. Its icon in the system tray shows what it is doing; its menu opens the app or the
-  tasks, pauses the background work and has the daemon start at login (off until you turn it on).
+  meaning. It also runs the agents of the chats. Its icon in the system tray shows what it is
+  doing and marks a chat that needs you; its menu opens the app, the tasks or the chats, pauses the background work and has the daemon start at login (off until you turn it on).
 - `memory-lane`, the desktop app, starts the daemon when none runs. The daemon goes on when the
   window is closed.
 - `mlane` is for agents and scripts. `mlane daemon start|stop|pause|resume|status` is the daemon's
@@ -102,16 +106,35 @@ For opencode, in `opencode.json`:
 The command line and the server work without the daemon. New documents are indexed and learned from
 while it runs; `mlane index` indexes on demand.
 
+## Chats
+
+An agent works in the project's folder, on what is checked out, with the project's memories and
+tasks at hand. You need Claude Code or opencode 2 on the `PATH`, signed in.
+
+- The daemon runs the agents, so they go on when the window is closed. You are notified when one
+  needs you or is finished while no window is at the front (a switch in Settings).
+- What an agent may do without asking is chosen for each chat: ask first, accept edits, auto, or
+  plan only. Memory Lane's own tools never ask; none of them deletes.
+- A message sent while the agent works is queued. After a turn that was stopped or failed the queue
+  waits for you, also when the daemon was restarted.
+- A chat on a task moves it to In progress with its first message. The agent is told to tick the
+  steps, to comment on what it did, and to move the task to Review. When a run changed files or
+  ran commands and the agent wrote no comment, its last words become one.
+- Enter sends, Shift+Enter makes a new line, Esc in the message box stops the turn. Ctrl+Tab and
+  Ctrl+1 to 9 change chats.
+
 ## What leaves the machine
 
 Nothing, until it is turned on. Search by meaning downloads a model once (about 130 MB) and runs
-it locally. Learning sends the text it reads to the model of the agent you choose.
+it locally. Learning sends the text it reads to the model of the agent you choose. A chat sends
+what you write, and what its agent reads, to that agent's model.
 
 ## Layout
 
 - `crates/memory-core`: the database, search, and the agents' tools, with no UI.
-- `crates/memory-service`: the embedding model, the extractor and the background service.
-- `crates/memory-daemon`: `memory-laned`, which runs the service behind the tray icon.
+- `crates/memory-service`: the embedding model, the extractor, the background service and the
+  chats with their agents.
+- `crates/memory-daemon`: `memory-laned`, which runs the service and the chats behind the tray icon.
 - `crates/memory-client`: how the other programs talk to the daemon.
 - `crates/memory-cli`: `mlane`, the command line and the MCP server.
 - `crates/memory-lane`: the desktop app (egui/eframe on wgpu).

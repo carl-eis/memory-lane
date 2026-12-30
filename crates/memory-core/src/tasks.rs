@@ -492,6 +492,27 @@ fn hash(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex()[..32].to_string()
 }
 
+/// Write an image into `dir`, under a name of its own.
+pub(crate) fn keep_in(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Image> {
+    std::fs::create_dir_all(dir)?;
+    let ending = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map_or_else(|| "png".into(), str::to_lowercase);
+    // The same image given twice is two files: each is deleted on its own. Nothing given
+    // as a name reaches the file system.
+    let mut key = blake3::Hasher::new();
+    key.update(bytes)
+        .update(&jiff::Timestamp::now().as_nanosecond().to_le_bytes());
+    let file = format!("{}.{ending}", &key.finalize().to_hex()[..32]);
+    std::fs::write(dir.join(&file), bytes)?;
+    Ok(Image {
+        name: name.into(),
+        file,
+    })
+}
+
 impl Db {
     fn tasks_where(&self, clause: &str, args: &[&dyn rusqlite::ToSql]) -> io::Result<Vec<Task>> {
         let mut statement = self
@@ -764,34 +785,12 @@ impl Db {
 
     /// The folder of a task's images, beside the database.
     pub fn task_images(&self, task: i64) -> PathBuf {
-        self.conn()
-            .path()
-            .and_then(|file| Path::new(file).parent())
-            .unwrap_or(Path::new("."))
-            .join("task-images")
-            .join(task.to_string())
+        self.folder().join("task-images").join(task.to_string())
     }
 
     /// Keep an image for a task, for the task or a comment to hold.
     pub fn keep_image(&self, task: i64, name: &str, bytes: &[u8]) -> io::Result<Image> {
-        let dir = self.task_images(task);
-        std::fs::create_dir_all(&dir)?;
-        let ending = Path::new(name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-            .map_or_else(|| "png".into(), str::to_lowercase);
-        // The same image given twice is two files: each is deleted on its own. Nothing given
-        // as a name reaches the file system.
-        let mut key = blake3::Hasher::new();
-        key.update(bytes)
-            .update(&jiff::Timestamp::now().as_nanosecond().to_le_bytes());
-        let file = format!("{}.{ending}", &key.finalize().to_hex()[..32]);
-        std::fs::write(dir.join(&file), bytes)?;
-        Ok(Image {
-            name: name.into(),
-            file,
-        })
+        keep_in(&self.task_images(task), name, bytes)
     }
 
     /// Delete the images a task has no more.

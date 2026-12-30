@@ -217,6 +217,15 @@ impl App {
             if ui.button("Edit").clicked() {
                 self.draft = Some(Draft::of(record));
             }
+            if self.link.state().is_some()
+                && ui
+                    .button("Add to the chat")
+                    .on_hover_text("Send it with the next message of the chat that is shown")
+                    .clicked()
+            {
+                let one = crate::chats::of_record(record);
+                todo.push(Action::Attach(record.project, one));
+            }
             if record.state == State::Current {
                 let label = if record.pinned { "Unpin" } else { "Pin" };
                 if ui

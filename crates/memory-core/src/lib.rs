@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+pub mod chats;
 pub mod db;
 pub mod docs;
 pub mod files;

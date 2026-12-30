@@ -3,7 +3,8 @@
 
 use std::sync::Arc;
 
-use memory_client::{Ask, State};
+use memory_client::{Ask, State, View};
+use memory_core::chats::Tally;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -18,14 +19,22 @@ enum Look {
     Working,
     Paused,
     Failed,
+    /// A chat waits for the user.
+    NeedsYou,
+    /// A chat has an answer that was not seen.
+    Answered,
 }
 
 fn look(state: &State) -> Look {
-    if state.paused {
-        Look::Paused
-    } else if state.error.is_some() {
+    if state.chats.needs_you > 0 {
+        Look::NeedsYou
+    } else if state.error.is_some() && !state.paused {
         Look::Failed
-    } else if state.doing.is_empty() {
+    } else if state.chats.unread > 0 {
+        Look::Answered
+    } else if state.paused {
+        Look::Paused
+    } else if state.doing.is_empty() && state.chats.working == 0 {
         Look::Idle
     } else {
         Look::Working
@@ -53,6 +62,8 @@ fn picture(look: Look) -> Vec<u8> {
         }
         Look::Working => [0x6B, 0xB5, 0xFF],
         Look::Failed => [0xF2, 0x5C, 0x54],
+        Look::NeedsYou => [0xFF, 0x7A, 0x1A],
+        Look::Answered => [0x5C, 0xC8, 0x7A],
     };
     let (middle, radius) = (SIZE as f32 - 7.5, 6.5);
     for (x, y, pixel) in icon.enumerate_pixels_mut() {
@@ -92,12 +103,20 @@ fn tasks(state: &State) -> String {
     }
 }
 
+fn chats(state: &State) -> String {
+    match state.chats.text() {
+        text if text.is_empty() => "Chats".into(),
+        text => format!("Chats · {text}"),
+    }
+}
+
 struct Tray {
     icon: TrayIcon,
     doing: MenuItem,
     spent: MenuItem,
     open: MenuItem,
     tasks: MenuItem,
+    chats: MenuItem,
     paused: CheckMenuItem,
     at_login: CheckMenuItem,
     quit: MenuItem,
@@ -111,6 +130,7 @@ impl Tray {
         let spent = MenuItem::new("", false, None);
         let open = MenuItem::new("Open Memory Lane", true, None);
         let tasks = MenuItem::new("", true, None);
+        let chats = MenuItem::new("", true, None);
         let paused = CheckMenuItem::new("Pause background work", true, false, None);
         let at_login = CheckMenuItem::new("Start at login", true, false, None);
         let quit = MenuItem::new("Quit", true, None);
@@ -121,6 +141,7 @@ impl Tray {
             &PredefinedMenuItem::separator(),
             &open,
             &tasks,
+            &chats,
             &PredefinedMenuItem::separator(),
             &paused,
             &at_login,
@@ -143,6 +164,7 @@ impl Tray {
             spent,
             open,
             tasks,
+            chats,
             paused,
             at_login,
             quit,
@@ -165,13 +187,16 @@ impl Tray {
             self.look = look;
         }
         let doing = doing(state);
-        let _ = self
-            .icon
-            .set_tooltip(Some(format!("Memory Lane\n{doing}").as_str()));
+        let mut tip = format!("Memory Lane\n{doing}");
+        if state.chats != Tally::default() {
+            tip.push_str(&format!("\n{}", chats(state)));
+        }
+        let _ = self.icon.set_tooltip(Some(tip.as_str()));
         self.doing.set_text(line(&doing));
         self.spent
             .set_text(format!("Learning · ${:.2} today", state.spent));
         self.tasks.set_text(tasks(state));
+        self.chats.set_text(chats(state));
         self.paused.set_checked(state.paused);
         self.at_login.set_checked(state.at_login == Some(true));
         self.at_login.set_enabled(state.at_login.is_some());
@@ -182,9 +207,11 @@ impl Tray {
     fn chosen(&self, event: &MenuEvent, host: &Arc<Host>) {
         let state = host.state();
         let ask = if event.id == *self.open.id() {
-            Ask::Show { tasks: false }
+            Ask::Show { view: View::Window }
         } else if event.id == *self.tasks.id() {
-            Ask::Show { tasks: true }
+            Ask::Show { view: View::Tasks }
+        } else if event.id == *self.chats.id() {
+            Ask::Show { view: View::Chats }
         } else if event.id == *self.paused.id() {
             Ask::Pause { on: !state.paused }
         } else if event.id == *self.at_login.id() {
@@ -271,7 +298,10 @@ impl Keeper {
                 ..
             }) if !cfg!(target_os = "macos") => {
                 if let Some(host) = &self.host {
-                    carry_out(host, Ask::Show { tasks: false });
+                    // What it shines for is what is shown.
+                    let marked = matches!(look(&host.state()), Look::NeedsYou | Look::Answered);
+                    let view = if marked { View::Chats } else { View::Window };
+                    carry_out(host, Ask::Show { view });
                 }
             }
             Wake::Icon(_) => {}
@@ -419,7 +449,20 @@ mod tests {
             (look(&state), doing(&state)),
             (Look::Paused, "Paused".into())
         );
-        let looks = [Look::Idle, Look::Working, Look::Paused, Look::Failed].map(picture);
+        state.chats.unread = 1;
+        assert_eq!(look(&state), Look::Answered);
+        state.chats.needs_you = 1;
+        assert_eq!(look(&state), Look::NeedsYou);
+        assert_eq!(chats(&state), "Chats · 1 needs you · 1 finished");
+        let looks = [
+            Look::Idle,
+            Look::Working,
+            Look::Paused,
+            Look::Failed,
+            Look::NeedsYou,
+            Look::Answered,
+        ]
+        .map(picture);
         for (n, one) in looks.iter().enumerate() {
             assert_eq!(one.len(), (SIZE * SIZE * 4) as usize);
             assert!(looks[n + 1..].iter().all(|other| other != one));

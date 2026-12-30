@@ -4,8 +4,8 @@
 //! Nothing is changed while the page draws. What a click asks for is an [`Act`], carried out
 //! after the frame's drawing.
 
-mod pictures;
-mod pieces;
+pub mod pictures;
+pub mod pieces;
 mod view;
 mod window;
 
@@ -16,6 +16,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use memory_core::chats::Chat;
 use memory_core::memory::{Found, Query, Record, State, Thing};
 use memory_core::tasks::{self, Date, Image, Label, Lane, Priority, Step, Task, YOU, between};
 use memory_core::tools::canon;
@@ -53,6 +54,9 @@ pub struct Env<'a> {
     pub memory: &'a Memory,
     pub scope: Scope,
     pub today: Date,
+    pub chats: &'a [Chat],
+    /// The background service runs.
+    pub running: bool,
 }
 
 impl Env<'_> {
@@ -360,7 +364,12 @@ impl Board {
             .and_then(|p| memory_core::git::branch(&p.root?));
     }
 
-    fn close(&mut self, memory: &Memory) {
+    /// Whether a task's window lies over the page.
+    pub fn over(&self) -> bool {
+        self.open.is_some()
+    }
+
+    pub fn close(&mut self, memory: &Memory) {
         let Some(id) = self.open.take() else { return };
         let detail = std::mem::take(&mut self.detail);
         if !detail.comment.trim().is_empty() {

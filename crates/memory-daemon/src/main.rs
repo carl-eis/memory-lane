@@ -7,15 +7,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod host;
+mod notify;
 mod server;
 mod tray;
 
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 use memory_client::Lock;
-use memory_service::{embed, extract};
+use memory_service::{chats, embed, extract};
 
 use host::{Host, Login, News, World};
 use server::Server;
@@ -55,10 +56,13 @@ fn world(file: &Path) -> World {
         runner: extract::programs(),
         downloaded: embed::downloaded,
         load: Box::new(embed::load),
-        open: Box::new(move |tasks| {
-            let args: &[&str] = if tasks { &["--tasks"] } else { &[] };
-            memory_client::spawn(&memory_client::beside("memory-lane")?, args, &database)
+        open: Box::new(move |view| {
+            let args = view.args();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            memory_client::spawn(&memory_client::beside("memory-lane")?, &args, &database)
         }),
+        agents: Arc::new(chats::Installed),
+        notify: Box::new(notify::show),
         login: AtLogin::new("Memory Lane").map(|login| Box::new(login) as Box<dyn Login>),
     }
 }
